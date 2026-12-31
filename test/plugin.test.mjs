@@ -14,12 +14,22 @@ import { startServer } from "../lib/server.mjs";
 import { ManagedProcess, processAlive } from "../lib/managed-process.mjs";
 import { detectLegacySystem, invalidateLegacyCache } from "../lib/system-legacy.mjs";
 
+const ORIGINAL_ENV = {
+  MCP_BRIDGE_DATA_DIR: process.env.MCP_BRIDGE_DATA_DIR,
+  MAGPIE_CONFIG_DIR: process.env.MAGPIE_CONFIG_DIR,
+  MCP_BRIDGE_LEGACY_DDNS_YAML: process.env.MCP_BRIDGE_LEGACY_DDNS_YAML,
+  MCP_BRIDGE_LEGACY_CADDYFILE: process.env.MCP_BRIDGE_LEGACY_CADDYFILE,
+};
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-plugin-test-"));
 process.env.MCP_BRIDGE_DATA_DIR = TEST_DATA_DIR;
 process.env.MAGPIE_CONFIG_DIR = path.join(TEST_DATA_DIR, "magpie-config");
 process.env.MCP_BRIDGE_LEGACY_DDNS_YAML = "";
 process.env.MCP_BRIDGE_LEGACY_CADDYFILE = "";
 process.once("exit", () => {
+  for (const [key, value] of Object.entries(ORIGINAL_ENV)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   try {
     fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
   } catch { /* ignore */ }
