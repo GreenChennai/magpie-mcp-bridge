@@ -339,6 +339,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .mcp-desc { font-size: 12.5px; color: var(--muted); margin: 0; }
 .mcp-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .mcp-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.mcp-version-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.extra-item { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 9px; }
 
 .extra-list {
   display: flex;
@@ -346,6 +348,58 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   gap: 8px;
   margin-top: 10px;
 }
+
+.advanced-settings > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  user-select: none;
+}
+.advanced-settings > summary::-webkit-details-marker { display: none; }
+.advanced-settings > summary::after {
+  content: "展开 ▾";
+  color: var(--accent);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.advanced-settings[open] > summary::after { content: "收起 ▴"; }
+.advanced-body { display: flex; flex-direction: column; gap: 12px; margin-top: 14px; }
+.advanced-inner { background: var(--surface-2); }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.48);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 1000;
+}
+.modal-card {
+  width: min(760px, 100%);
+  max-height: min(90vh, 860px);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+.modal-head, .modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.modal-foot { border-top: 1px solid var(--border); border-bottom: 0; justify-content: flex-end; }
+.modal-body { padding: 16px 18px; overflow: auto; }
 
 .toast {
   position: fixed;

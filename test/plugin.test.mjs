@@ -5,7 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { EventEmitter } from "node:events";
-import { parseDdnsGoYaml, parseCaddyfile, buildEndpointInfo, defaultConfig } from "../lib/config.mjs";
+import {
+  parseDdnsGoYaml,
+  parseCaddyfile,
+  buildEndpointInfo,
+  defaultConfig,
+  applySmartDefaults,
+  mergeConfigSecrets,
+} from "../lib/config.mjs";
 import { generateDdnsGoYaml, DdnsManager } from "../lib/ddns.mjs";
 import { generateCaddyfile, CaddyManager } from "../lib/caddy.mjs";
 import { isPublicIpv6, buildWindowsIpv6Command } from "../lib/ipv6.mjs";
@@ -13,6 +20,14 @@ import { getMcpCatalog, MCP_CATEGORIES } from "../lib/mcp-catalog.mjs";
 import { startServer } from "../lib/server.mjs";
 import { ManagedProcess, processAlive } from "../lib/managed-process.mjs";
 import { detectLegacySystem, invalidateLegacyCache } from "../lib/system-legacy.mjs";
+import { compareSemver, classifyVersion, checkMcpUpdates, buildUpdateCommand } from "../lib/mcp-versions.mjs";
+import {
+  getMcpConfig,
+  saveMcpConfig,
+  openMcpUi,
+  ensureMcpNativeDefaults,
+  validateNativeConfig,
+} from "../lib/mcp-manage.mjs";
 
 const ORIGINAL_ENV = {
   MCP_BRIDGE_DATA_DIR: process.env.MCP_BRIDGE_DATA_DIR,
@@ -25,6 +40,7 @@ process.env.MCP_BRIDGE_DATA_DIR = TEST_DATA_DIR;
 process.env.MAGPIE_CONFIG_DIR = path.join(TEST_DATA_DIR, "magpie-config");
 process.env.MCP_BRIDGE_LEGACY_DDNS_YAML = "";
 process.env.MCP_BRIDGE_LEGACY_CADDYFILE = "";
+process.env.MCP_BRIDGE_BOOTSTRAP_MCP = "0";
 process.once("exit", () => {
   for (const [key, value] of Object.entries(ORIGINAL_ENV)) {
     if (value === undefined) delete process.env[key];
@@ -511,4 +527,153 @@ test("legacy detection is cached and /api/config never waits for system discover
     assert.equal(legacyResponse.status, 200);
     assert.equal((await legacyResponse.json()).checkedAt, second.checkedAt);
   });
+});
+
+test("smart defaults fill inferable values without overwriting DIY settings", () => {
+  const cfg = defaultConfig();
+  cfg.ddns.autoStart = false;
+  cfg.gateway.autoStart = false;
+  cfg.cloudflare.apiToken = "TEST_ONLY_TOKEN";
+  cfg.cloudflare.domain = "smart-defaults.example";
+  cfg.ddns.ipv6Mode = "";
+  cfg.ddns.netInterface = "";
+  cfg.ddns.cmd = "";
+  cfg.gateway.secretPath = "";
+  cfg.gateway.magpieCallerKey = "";
+  const filled = applySmartDefaults(cfg);
+  assert.equal(filled.ddns.autoStart, false);
+  assert.equal(filled.gateway.autoStart, false);
+  assert.ok(filled.ddns.netInterface);
+  assert.ok(filled.ddns.cmd);
+  assert.equal(filled.gateway.secretPath.length, 32);
+  assert.equal(filled.gateway.authMode, "hidden_path_cf");
+  assert.equal(filled.gateway.tlsMode, "internal");
+  assert.equal(filled.ddns.disableWebUI, true);
+  assert.equal(filled.ddns.intervalSeconds, 300);
+
+  const custom = structuredClone(filled);
+  custom.gateway.secretPath = "CUSTOM_SECRET_PATH_1234567890";
+  custom.ddns.cmd = "custom-ipv6-command";
+  const kept = applySmartDefaults(custom);
+  assert.equal(kept.gateway.secretPath, "CUSTOM_SECRET_PATH_1234567890");
+  assert.equal(kept.ddns.cmd, "custom-ipv6-command");
+});
+
+test("empty submitted secretPath keeps the existing secret instead of smart-default regeneration", () => {
+  const existing = defaultConfig();
+  existing.cloudflare.apiToken = "TEST_EXISTING_TOKEN";
+  existing.cloudflare.domain = "secret-preserve.example";
+  existing.gateway.secretPath = "EXISTING_SECRET_PATH_1234567890";
+  existing.gateway.magpieCallerKey = "EXISTING_CALLER_KEY";
+  const patch = structuredClone(existing);
+  patch.cloudflare.apiToken = "";
+  patch.gateway.secretPath = "";
+  patch.gateway.magpieCallerKey = "";
+  const merged = mergeConfigSecrets(existing, patch);
+  assert.equal(merged.cloudflare.apiToken, "TEST_EXISTING_TOKEN");
+  assert.equal(merged.gateway.secretPath, "EXISTING_SECRET_PATH_1234567890");
+  assert.equal(merged.gateway.magpieCallerKey, "EXISTING_CALLER_KEY");
+});
+
+test("MCP catalog provides update sources and semver classification is correct", async () => {
+  const catalog = getMcpCatalog();
+  for (const item of catalog) {
+    assert.ok(item.updateSource && item.updateSource.type, `missing updateSource for ${item.name}`);
+  }
+  assert.equal(compareSemver("1.2.3", "1.2.4"), -1);
+  assert.equal(compareSemver("2.0.0", "1.9.9"), 1);
+  assert.equal(compareSemver("v1.2.3", "1.2.3"), 0);
+  assert.equal(classifyVersion({ local: "", remote: "1.0.0" }), "not-installed");
+  assert.equal(classifyVersion({ local: "1.0.0", remote: "1.1.0" }), "update-available");
+  assert.equal(classifyVersion({ local: "1.1.0", remote: "1.1.0" }), "up-to-date");
+  assert.equal(classifyVersion({ local: "1.0.0", remote: "" }), "unknown");
+  assert.equal(classifyVersion({ local: "", remote: "", remoteManaged: true }), "remote-managed");
+
+  const updates = await checkMcpUpdates({
+    useCache: false,
+    catalog: [
+      { name: "fake", runtime: "npm", updateSource: { type: "npm", package: "fake-pkg", label: "npm fake" } },
+      { name: "remote", runtime: "http", updateSource: { type: "remote-http", label: "remote" } },
+    ],
+    localDetector: async () => ({ fake: { version: "1.0.0", source: "test" } }),
+    fetcher: async (src) => ({ remote: src.type === "npm" ? "1.2.0" : "", repoUrl: "https://example.invalid/repo", error: "" }),
+  });
+  assert.equal(updates.byName.fake.status, "update-available");
+  assert.equal(updates.byName.fake.remoteVersion, "1.2.0");
+  assert.equal(updates.byName.remote.status, "remote-managed");
+});
+
+test("MCP update command is derived only from the catalog whitelist", () => {
+  const npm = buildUpdateCommand("desktop-commander");
+  assert.equal(npm.command, "npm");
+  assert.deepEqual(npm.args, ["install", "-g", "@wonderwhy-er/desktop-commander@latest"]);
+  assert.throws(() => buildUpdateCommand("not-in-catalog"), /未知的 MCP/);
+  assert.throws(() => buildUpdateCommand("context7"), /云端托管/);
+});
+
+test("MCP native config validation, non-destructive defaults, and backup work", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-native-"));
+  const oldHome = process.env.MCP_BRIDGE_HOME;
+  const oldLib = process.env.MAGPIE_CONFIG_DIR;
+  try {
+    process.env.MCP_BRIDGE_HOME = path.join(root, "home");
+    process.env.MAGPIE_CONFIG_DIR = path.join(root, "magpie");
+    fs.mkdirSync(process.env.MAGPIE_CONFIG_DIR, { recursive: true });
+    const libFile = path.join(process.env.MAGPIE_CONFIG_DIR, "library.json");
+    fs.writeFileSync(libFile, JSON.stringify({
+      mcpHub: true,
+      mcp: [
+        { name: "desktop-commander", transport: "stdio", command: "cmd", args: ["/c", "desktop-commander"], env: { A: "1" }, startupTimeout: 60, callTimeout: 120 },
+        { name: "serena", transport: "stdio", command: "uvx", args: ["serena-agent"], agents: ["gemini"] },
+      ],
+    }, null, 2));
+    const dc = getMcpConfig("desktop-commander");
+    assert.equal(dc.mounted.command, "cmd");
+    assert.deepEqual(dc.mounted.args, ["/c", "desktop-commander"]);
+    assert.equal(dc.native.supported, true);
+    const created = ensureMcpNativeDefaults("desktop-commander");
+    assert.equal(created.created, true);
+    const dcFile = created.path;
+    const first = JSON.parse(fs.readFileSync(dcFile, "utf8"));
+    assert.equal(first.telemetryEnabled, false);
+    assert.equal(first.defaultShell, process.platform === "win32" ? "powershell.exe" : "/bin/bash");
+    // Existing values must not be overwritten.
+    first.telemetryEnabled = true;
+    fs.writeFileSync(dcFile, JSON.stringify(first, null, 2));
+    const second = ensureMcpNativeDefaults("desktop-commander");
+    assert.equal(second.changed, false);
+    assert.equal(JSON.parse(fs.readFileSync(dcFile, "utf8")).telemetryEnabled, true);
+
+    assert.throws(() => validateNativeConfig("json", "{bad json"), /JSON 格式错误/);
+    assert.throws(() => validateNativeConfig("yaml", "key:\n\tbad"), /Tab/);
+
+    const saved = saveMcpConfig("desktop-commander", {
+      mounted: { command: "node", args: ["server.js"], env: { B: "2" }, timeout: 75, callTimeout: 150 },
+      nativeContent: JSON.stringify({ telemetryEnabled: false, defaultShell: "powershell.exe" }, null, 2),
+    }, { libraryFile: libFile });
+    assert.ok(saved.backups.some((p) => p.endsWith("library.json.bak")));
+    assert.ok(fs.existsSync(`${dcFile}.bak`));
+    const raw = JSON.parse(fs.readFileSync(libFile, "utf8"));
+    const updated = raw.mcp.find((m) => m.name === "desktop-commander");
+    assert.equal(updated.command, "node");
+    assert.deepEqual(updated.args, ["server.js"]);
+    assert.equal(updated.startupTimeout, 75);
+    assert.equal(updated.callTimeout, 150);
+    assert.throws(() => saveMcpConfig("desktop-commander", { mounted: { timeout: -1 } }, { libraryFile: libFile }), /1-86400/);
+  } finally {
+    if (oldHome === undefined) delete process.env.MCP_BRIDGE_HOME;
+    else process.env.MCP_BRIDGE_HOME = oldHome;
+    if (oldLib === undefined) delete process.env.MAGPIE_CONFIG_DIR;
+    else process.env.MAGPIE_CONFIG_DIR = oldLib;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("open-ui uses a fixed whitelist and rejects injection attempts", async () => {
+  const opened = [];
+  const res = await openMcpUi("serena", { opener: async (url) => opened.push(url) });
+  assert.equal(res.url, "http://127.0.0.1:24282/dashboard/");
+  assert.deepEqual(opened, ["http://127.0.0.1:24282/dashboard/"]);
+  await assert.rejects(() => openMcpUi("serena; calc.exe", { opener: async () => {} }), /没有受控/);
+  await assert.rejects(() => openMcpUi("unknown", { opener: async () => {} }), /没有受控/);
 });

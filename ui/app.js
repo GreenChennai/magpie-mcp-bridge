@@ -229,6 +229,8 @@ function populateSettingsForm() {
   $("ddns-ipv6-mode").value = cfg.ddns?.ipv6Mode || "cmd";
   $("ddns-interval").value = cfg.ddns?.intervalSeconds || 300;
   $("ddns-autostart").checked = Boolean(cfg.ddns?.autoStart);
+  const openbox = $("openbox-autostart");
+  if (openbox) openbox.checked = Boolean(cfg.ddns?.autoStart && cfg.gateway?.autoStart);
   $("ddns-cmd").value = cfg.ddns?.cmd || "";
   $("ddns-bin").value = cfg.ddns?.binaryPath || "";
   $("ddns-yaml").value = cfg.ddns?.configPath || "";
@@ -259,6 +261,8 @@ function populateSettingsForm() {
 }
 
 function readSettingsForm() {
+  const openbox = $("openbox-autostart");
+  const autoStart = openbox ? openbox.checked : Boolean($("ddns-autostart").checked && $("gateway-autostart").checked);
   const extraDomains = $("cf-extra-domains")
     .value.split(/\r?\n/)
     .map((s) => s.trim())
@@ -272,7 +276,7 @@ function readSettingsForm() {
       extraDomains,
     },
     ddns: {
-      autoStart: $("ddns-autostart").checked,
+      autoStart,
       ipv6Mode: $("ddns-ipv6-mode").value,
       netInterface: $("ddns-iface").value,
       intervalSeconds: Number($("ddns-interval").value) || 300,
@@ -284,7 +288,7 @@ function readSettingsForm() {
       disableWebUI: $("ddns-disable-webui").checked,
     },
     gateway: {
-      autoStart: $("gateway-autostart").checked,
+      autoStart,
       authMode: $("gw-auth-mode").value,
       tlsMode: $("gw-tls-mode").value,
       secretPath: $("gw-secret-path").value.trim(),
@@ -360,17 +364,47 @@ function renderMcp() {
           : `<span class="badge warn">已暂停</span>`
         : `<span class="badge">未挂载</span>`;
 
+      const ver = item.version || {};
+      const statusLabels = {
+        "up-to-date": ["最新", "ok"],
+        "update-available": ["有更新", "warn"],
+        "not-installed": ["未安装", "warn"],
+        "remote-managed": ["云端托管", "accent"],
+        "unknown": ["未知", ""],
+        installed: ["已安装", "ok"],
+      };
+      const [vLabel, vCls] = statusLabels[ver.status] || ["未检查", ""];
+      const versionLine = ver.localVersion
+        ? `当前 ${escapeHtml(ver.localVersion)}${ver.remoteVersion ? ` → 远端 ${escapeHtml(ver.remoteVersion)}` : ""}`
+        : "当前版本未检测到";
+      const versionBadge = `<span class="badge ${vCls}" data-version-status="${escapeHtml(ver.status || "")}">${vLabel}</span>`;
+      const versionMeta = `<div class="mcp-version-line small muted" data-version-name="${escapeHtml(item.name)}">${versionLine} ${versionBadge}</div>`;
+
+      const manageButtons = item.mounted
+        ? `
+          <button class="btn btn-sm" data-act="config" data-name="${escapeHtml(item.name)}">配置</button>
+          <button class="btn btn-sm" data-act="restart" data-name="${escapeHtml(item.name)}">重启</button>
+          ${item.hasUi ? `<button class="btn btn-sm" data-act="open-ui" data-name="${escapeHtml(item.name)}">打开界面</button>` : ""}
+        `
+        : "";
+      const updateButton = ver.status === "update-available"
+        ? `<button class="btn btn-primary btn-sm" data-act="update" data-name="${escapeHtml(item.name)}">一键更新</button>`
+        : "";
+
       const actionButtons = item.mounted
         ? `
           <button class="btn btn-sm" data-act="toggle" data-name="${escapeHtml(item.name)}" data-enable="${!item.enabled}">
             ${item.enabled ? "暂停" : "启用"}
           </button>
+          ${manageButtons}
           <button class="btn btn-danger btn-sm" data-act="remove" data-name="${escapeHtml(item.name)}">移除</button>
+          ${updateButton}
         `
         : `
           <button class="btn btn-primary btn-sm" data-act="install" data-id="${escapeHtml(item.id)}">
             ${item.source === "local-deploy" ? "一键部署并挂载" : "挂载到路由"}
           </button>
+          ${updateButton}
         `;
 
       return `
@@ -386,6 +420,7 @@ function renderMcp() {
               ${srcBadge}
               <span class="badge">${escapeHtml(item.runtime)}</span>
             </div>
+            ${versionMeta}
           </div>
           <div class="mcp-actions">
             <span class="mono small muted">${escapeHtml(item.name)}</span>
@@ -415,6 +450,26 @@ function renderMcp() {
           const res = await api("/api/mcp/remove", { method: "POST", body: { name: btn.dataset.name } });
           state.mcp = res.overview;
           toast(`已从 Magpie 移除 ${btn.dataset.name}`);
+        } else if (act === "check") {
+          const res = await api("/api/mcp/check-updates", { method: "POST" });
+          state.mcp = res.overview;
+          toast("版本检查完成");
+        } else if (act === "update") {
+          toast(`正在更新 ${btn.dataset.name}，请稍候…`, 8000);
+          const res = await api("/api/mcp/update", { method: "POST", body: { name: btn.dataset.name } });
+          state.mcp = res.overview;
+          toast(`${btn.dataset.name} 已更新${res.result?.restartError ? `（重启提示：${res.result.restartError}）` : "并刷新挂载"}`);
+        } else if (act === "config") {
+          await openMcpConfig(btn.dataset.name);
+          return;
+        } else if (act === "restart") {
+          toast(`正在重启 ${btn.dataset.name}…`, 6000);
+          const res = await api("/api/mcp/restart", { method: "POST", body: { name: btn.dataset.name } });
+          state.mcp = res.overview;
+          toast(`${btn.dataset.name} 已重启`);
+        } else if (act === "open-ui") {
+          await api("/api/mcp/open-ui", { method: "POST", body: { name: btn.dataset.name } });
+          toast(`已打开 ${btn.dataset.name} 界面`);
         }
         renderMcp();
         loadStatus();
@@ -433,11 +488,112 @@ function renderMcp() {
     extraList.innerHTML = m.extraMounted
       .map(
         (e) =>
-          `<span class="badge ${e.enabled ? "ok" : ""}">${escapeHtml(e.name)} (${escapeHtml(e.transport)})</span>`,
+          `<div class="extra-item">
+            <span class="badge ${e.enabled ? "ok" : ""}">${escapeHtml(e.name)} (${escapeHtml(e.transport)})</span>
+            <button class="btn btn-sm" data-act="config" data-name="${escapeHtml(e.name)}">配置</button>
+            <button class="btn btn-sm" data-act="restart" data-name="${escapeHtml(e.name)}">重启</button>
+          </div>`,
       )
       .join("");
+    extraList.querySelectorAll("button[data-act]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          if (btn.dataset.act === "config") {
+            await openMcpConfig(btn.dataset.name);
+          } else {
+            const res = await api("/api/mcp/restart", { method: "POST", body: { name: btn.dataset.name } });
+            state.mcp = res.overview;
+            renderMcp();
+            toast(`${btn.dataset.name} 已重启`);
+          }
+        } catch (err) {
+          toast(`操作失败: ${err.message}`, 5000);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
   } else {
     $("extra-mcp-card").classList.add("hidden");
+  }
+}
+
+let editingMcpName = "";
+
+async function openMcpConfig(name) {
+  const data = await api(`/api/mcp/config?name=${encodeURIComponent(name)}`);
+  editingMcpName = name;
+  $("mcp-config-title").textContent = `配置 · ${data.displayName || name}`;
+  $("mcp-config-subtitle").textContent = `Magpie Library 路由挂载参数${data.native?.supported ? " + 本地原生配置" : ""}`;
+  $("mcp-cfg-transport").value = data.mounted?.transport || "stdio";
+  $("mcp-cfg-timeout").value = data.mounted?.timeout ?? "";
+  $("mcp-cfg-call-timeout").value = data.mounted?.callTimeout ?? "";
+  $("mcp-cfg-url").value = data.mounted?.url || "";
+  $("mcp-cfg-command").value = data.mounted?.command || "";
+  $("mcp-cfg-args").value = (data.mounted?.args || []).join("\n");
+  $("mcp-cfg-env").value = JSON.stringify(data.mounted?.env || {}, null, 2);
+  const nativeWrap = $("mcp-cfg-native-wrap");
+  if (data.native?.supported) {
+    nativeWrap.classList.remove("hidden");
+    $("mcp-cfg-native-label").textContent = `本地原生配置 · ${data.native.path}${data.native.exists ? "" : "（尚不存在，保存时创建）"}`;
+    $("mcp-cfg-native").value = data.native.content || "";
+  } else {
+    nativeWrap.classList.add("hidden");
+    $("mcp-cfg-native").value = "";
+  }
+  $("mcp-cfg-status").textContent = "";
+  $("mcp-config-modal").classList.remove("hidden");
+}
+
+function closeMcpConfig() {
+  editingMcpName = "";
+  $("mcp-config-modal").classList.add("hidden");
+}
+
+async function submitMcpConfig(restart) {
+  if (!editingMcpName) return;
+  let env;
+  try {
+    env = JSON.parse($("mcp-cfg-env").value || "{}");
+  } catch (err) {
+    $("mcp-cfg-status").textContent = `Env JSON 格式错误: ${err.message}`;
+    $("mcp-cfg-status").className = "small status-note err";
+    return;
+  }
+  const body = {
+    name: editingMcpName,
+    mounted: {
+      transport: $("mcp-cfg-transport").value,
+      command: $("mcp-cfg-command").value,
+      args: $("mcp-cfg-args").value.split(/\r?\n/).filter((line) => line !== ""),
+      env,
+      timeout: $("mcp-cfg-timeout").value || null,
+      callTimeout: $("mcp-cfg-call-timeout").value || null,
+      url: $("mcp-cfg-url").value,
+    },
+  };
+  if (!$("mcp-cfg-native-wrap").classList.contains("hidden")) {
+    body.nativeContent = $("mcp-cfg-native").value;
+  }
+  $("btn-save-mcp-config").disabled = true;
+  $("btn-save-restart-mcp").disabled = true;
+  const targetName = editingMcpName;
+  try {
+    await api("/api/mcp/config", { method: "POST", body });
+    if (restart) {
+      const res = await api("/api/mcp/restart", { method: "POST", body: { name: targetName } });
+      state.mcp = res.overview;
+    }
+    closeMcpConfig();
+    renderMcp();
+    toast(restart ? `${targetName} 已保存并重启` : "MCP 配置已保存");
+  } catch (err) {
+    $("mcp-cfg-status").textContent = `保存失败: ${err.message}`;
+    $("mcp-cfg-status").className = "small status-note err";
+  } finally {
+    $("btn-save-mcp-config").disabled = false;
+    $("btn-save-restart-mcp").disabled = false;
   }
 }
 
@@ -514,6 +670,14 @@ $("btn-refresh").addEventListener("click", async () => {
   await Promise.all([loadStatus(), loadMcp()]);
   toast("状态已刷新");
 });
+
+$("openbox-autostart").addEventListener("change", (e) => {
+  $("ddns-autostart").checked = e.target.checked;
+  $("gateway-autostart").checked = e.target.checked;
+});
+
+$("btn-openbox-save").addEventListener("click", () => saveForm(true));
+$("btn-openbox-import").addEventListener("click", () => $("btn-import-local").click());
 
 $("btn-import-local").addEventListener("click", async () => {
   try {
@@ -678,6 +842,30 @@ $("btn-toggle-router").addEventListener("click", async () => {
   } catch (err) {
     toast(`切换失败: ${err.message}`, 5000);
   }
+});
+
+$("btn-check-updates").addEventListener("click", async () => {
+  const btn = $("btn-check-updates");
+  btn.disabled = true;
+  toast("正在检查全部 MCP 版本更新…", 6000);
+  try {
+    const res = await api("/api/mcp/check-updates", { method: "POST" });
+    state.mcp = res.overview;
+    renderMcp();
+    const count = (res.updates?.items || []).filter((i) => i.status === "update-available").length;
+    toast(count ? `发现 ${count} 个可更新 MCP` : "全部本地 MCP 均为最新版本");
+  } catch (err) {
+    toast(`检查更新失败: ${err.message}`, 5000);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btn-close-mcp-config").addEventListener("click", closeMcpConfig);
+$("btn-save-mcp-config").addEventListener("click", () => submitMcpConfig(false));
+$("btn-save-restart-mcp").addEventListener("click", () => submitMcpConfig(true));
+$("mcp-config-modal").addEventListener("click", (e) => {
+  if (e.target === $("mcp-config-modal")) closeMcpConfig();
 });
 
 $("btn-starter-pack").addEventListener("click", async () => {

@@ -132,7 +132,8 @@
       <section class="panel" id="panel-settings">
         <form id="settings-form" class="form-stack">
           <div class="card">
-            <h2>1. Cloudflare 域名与 Token</h2>
+            <h2>开箱即用设置</h2>
+            <p class="muted small">只需填写 Cloudflare Token 与主域名。保存时插件会自动补齐 IPv6 网卡/筛选命令、32 位隐藏路径、Magpie Caller Key、二进制路径与安全默认参数。</p>
             <div class="grid-2">
               <label class="field">
                 <span>Cloudflare API Token（需 Zone:DNS:Edit 权限）</span>
@@ -147,6 +148,27 @@
                 <input type="text" id="cf-domain" placeholder="输入你的 Cloudflare 托管子域名">
               </label>
             </div>
+            <label class="field checkbox-field mt-8">
+              <input type="checkbox" id="openbox-autostart" checked>
+              <span>开箱即用托管（随 Magpie 自动启动并托管 DDNS-GO 与 Caddy；一键接管外部同类进程）</span>
+            </label>
+            <div class="btn-row mt-8">
+              <button type="button" class="btn btn-primary" id="btn-openbox-save">保存并热重载服务</button>
+              <button type="button" class="btn btn-ghost" id="btn-openbox-import">导入本机配置</button>
+            </div>
+            <div id="cf-verify-result" class="small muted"></div>
+          </div>
+
+          <details class="card advanced-settings" id="advanced-settings">
+            <summary>
+              <span>
+                <strong>高级设置与 DIY 参数</strong>
+                <span class="muted small">（默认收起：IPv6、路径、端口、WebUI、小黄云、TLS、Bearer、Caller Key、存储目录与配置预览）</span>
+              </span>
+            </summary>
+            <div class="advanced-body">
+          <div class="card advanced-inner">
+            <h2>1. Cloudflare 域名与 Token</h2>
             <div class="grid-2">
               <label class="field checkbox-field">
                 <input type="checkbox" id="cf-proxied" checked>
@@ -157,10 +179,9 @@
                 <textarea id="cf-extra-domains" rows="2" placeholder="可选，每行填写一个附加子域名"></textarea>
               </label>
             </div>
-            <div id="cf-verify-result" class="small muted"></div>
           </div>
 
-          <div class="card">
+          <div class="card advanced-inner">
             <h2>2. 公网 IPv6 获取与 DDNS-GO 参数</h2>
             <div class="callout">
               <strong>托管运行目录（插件独立）</strong>
@@ -224,7 +245,7 @@
             </div>
           </div>
 
-          <div class="card">
+          <div class="card advanced-inner">
             <h2>3. Caddy 网关鉴权与 Magpie 路由联动</h2>
             <label class="field checkbox-field">
               <input type="checkbox" id="gateway-autostart">
@@ -299,6 +320,8 @@
               </label>
             </div>
           </div>
+            </div>
+          </details>
 
           <div class="sticky-save">
             <button type="button" class="btn btn-ghost" id="btn-preview-cfg">预览生成的配置</button>
@@ -339,6 +362,7 @@
           </div>
           <div class="btn-row">
             <button class="btn btn-sm" id="btn-toggle-router">切换路由</button>
+            <button class="btn btn-sm" id="btn-check-updates">检查全部版本更新</button>
             <button class="btn btn-primary btn-sm" id="btn-starter-pack">一键部署 Gemini 控机 5 件套</button>
           </div>
         </div>
@@ -373,6 +397,62 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <div class="modal-backdrop hidden" id="mcp-config-modal" role="dialog" aria-modal="true" aria-labelledby="mcp-config-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="mcp-config-title">MCP 配置</h2>
+          <p class="muted small" id="mcp-config-subtitle">编辑 Magpie 路由挂载参数与本地原生配置</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btn-close-mcp-config" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="grid-2">
+          <label class="field">
+            <span>Transport</span>
+            <select id="mcp-cfg-transport">
+              <option value="stdio">stdio</option>
+              <option value="http">http</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>启动超时 (timeout 秒)</span>
+            <input type="number" id="mcp-cfg-timeout" min="1" max="86400">
+          </label>
+          <label class="field">
+            <span>调用超时 (callTimeout 秒)</span>
+            <input type="number" id="mcp-cfg-call-timeout" min="1" max="86400">
+          </label>
+          <label class="field">
+            <span>HTTP URL</span>
+            <input type="text" id="mcp-cfg-url" class="mono" placeholder="http transport 使用">
+          </label>
+        </div>
+        <label class="field">
+          <span>Command</span>
+          <input type="text" id="mcp-cfg-command" class="mono">
+        </label>
+        <label class="field">
+          <span>Args（每行一个参数）</span>
+          <textarea id="mcp-cfg-args" rows="4" class="mono"></textarea>
+        </label>
+        <label class="field">
+          <span>Env（JSON 键值对象）</span>
+          <textarea id="mcp-cfg-env" rows="4" class="mono"></textarea>
+        </label>
+        <div id="mcp-cfg-native-wrap" class="hidden">
+          <div class="small muted mb-4" id="mcp-cfg-native-label">本地原生配置</div>
+          <textarea id="mcp-cfg-native" rows="10" class="mono"></textarea>
+        </div>
+        <div class="small status-note" id="mcp-cfg-status"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" id="btn-save-mcp-config" type="button">仅保存配置</button>
+        <button class="btn btn-primary" id="btn-save-restart-mcp" type="button">保存并重启 MCP</button>
+      </div>
+    </div>
   </div>
 
   <div class="toast" id="toast"></div>

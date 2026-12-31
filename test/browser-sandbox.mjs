@@ -127,19 +127,47 @@ async function main() {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-browser-"));
   const dataDir = path.join(tempRoot, "data");
   const chromeProfile = path.join(tempRoot, "chrome-profile");
-  fs.mkdirSync(dataDir, { recursive: true });
-  fs.writeFileSync(path.join(dataDir, "config.json"), JSON.stringify(makeConfig(), null, 2), "utf8");
-  process.env.MCP_BRIDGE_DATA_DIR = dataDir;
-  process.env.MAGPIE_CONFIG_DIR = path.join(tempRoot, "magpie-config");
-  process.env.MCP_BRIDGE_LEGACY_DDNS_YAML = "";
-  process.env.MCP_BRIDGE_LEGACY_CADDYFILE = "";
-
-  const { startServer } = await import("../lib/server.mjs");
   const appPort = randomPort();
   const hostPort = randomPort();
   const debugPort = randomPort();
-  const server = await startServer({ port: appPort, autoHost: false, warmLegacy: false });
   const appUrl = `http://127.0.0.1:${appPort}/`;
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, "config.json"), JSON.stringify(makeConfig(), null, 2), "utf8");
+  const tempMagpieDir = path.join(tempRoot, "magpie-config");
+  fs.mkdirSync(tempMagpieDir, { recursive: true });
+  const tempLibrary = {
+    mcpHub: true,
+    mcp: [
+      {
+        name: "desktop-commander",
+        transport: "stdio",
+        command: "cmd",
+        args: ["/c", "desktop-commander"],
+        env: {},
+        startupTimeout: 60,
+        callTimeout: 120,
+      },
+      {
+        name: "serena",
+        transport: "stdio",
+        command: "uvx",
+        args: ["-p", "3.13", "serena-agent", "start-mcp-server"],
+        env: {},
+        startupTimeout: 60,
+        callTimeout: 120,
+      },
+    ],
+  };
+  fs.writeFileSync(path.join(tempMagpieDir, "library.json"), JSON.stringify(tempLibrary, null, 2), "utf8");
+  process.env.MCP_BRIDGE_DATA_DIR = dataDir;
+  process.env.MAGPIE_CONFIG_DIR = tempMagpieDir;
+  process.env.MCP_BRIDGE_HOME = path.join(tempRoot, "home");
+  process.env.MCP_BRIDGE_LEGACY_DDNS_YAML = "";
+  process.env.MCP_BRIDGE_LEGACY_CADDYFILE = "";
+  process.env.MCP_BRIDGE_BOOTSTRAP_MCP = "0";
+  process.env.MAGPIE_BIN = "";
+  const { startServer } = await import("../lib/server.mjs");
+  const server = await startServer({ port: appPort, autoHost: false, warmLegacy: false, bootstrapMcp: false });
   const hostPage = `<!doctype html><meta charset="utf-8"><title>Magpie Sandbox Harness</title>
 <style>html,body,#frame{margin:0;width:100%;height:100%;border:0}</style>
 <iframe id="frame" src="${appUrl}" sandbox="allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads"></iframe>`;
@@ -250,7 +278,7 @@ async function main() {
         ddnsInfo: document.querySelector("#val-ddns-info")?.textContent || "",
         caddyBadge: document.querySelector("#badge-caddy")?.textContent || "",
         caddyInfo: document.querySelector("#val-caddy-info")?.textContent || "",
-        endpointReady: (document.querySelector("#val-endpoint-url")?.textContent || "").includes("browser-test.example"),
+        endpointReady: /^https:\\/\\/[^/\\s]+\\/.+/.test(document.querySelector("#val-endpoint-url")?.textContent || ""),
         activeTab: document.querySelector(".tab.active")?.dataset?.tab || ""
       }))()`);
       if (
@@ -277,10 +305,20 @@ async function main() {
     ) {
       throw new Error(`UI stayed on placeholders: ${JSON.stringify(uiState)}`);
     }
-
     await evaluate(`!document.querySelector('.tab[data-tab="settings"]').click()`);
     await delay(200);
     const tabAfter = await evaluate(`document.querySelector(".tab.active")?.dataset?.tab || ""`);
+    const detailsDefault = await evaluate(`(() => {
+      const details = document.querySelector("#advanced-settings");
+      if (!details) return { exists: false };
+      const initiallyOpen = details.open;
+      const summary = details.querySelector("summary");
+      if (summary) summary.click();
+      return { exists: true, initiallyOpen, openAfterClick: details.open };
+    })()`);
+    if (!detailsDefault.exists || detailsDefault.initiallyOpen || !detailsDefault.openAfterClick) {
+      throw new Error(`Advanced settings details behavior is wrong: ${JSON.stringify(detailsDefault)}`);
+    }
     await evaluate(`!document.querySelector('.tab[data-tab="overview"]').click()`);
     const refreshClicked = await evaluate(`(() => {
       const button = document.querySelector("#btn-refresh");
@@ -289,6 +327,60 @@ async function main() {
       return true;
     })()`);
     if (tabAfter !== "settings" || !refreshClicked) throw new Error("Tab or refresh click did not respond");
+
+    await evaluate(`!document.querySelector('.tab[data-tab="mcp"]').click()`);
+    let mcpState = null;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      mcpState = await evaluate(`(() => ({
+        activeTab: document.querySelector(".tab.active")?.dataset?.tab || "",
+        cards: document.querySelectorAll("#mcp-grid .mcp-card").length,
+        versionLines: document.querySelectorAll("#mcp-grid .mcp-version-line").length,
+        hasCheckButton: Boolean(document.querySelector("#btn-check-updates")),
+        hasInstallButton: Boolean(document.querySelector('#mcp-grid button[data-act="install"]'))
+      }))()`);
+      if (mcpState?.activeTab === "mcp" && mcpState.cards > 0 && mcpState.versionLines > 0 && mcpState.hasCheckButton) break;
+      await delay(150);
+    }
+    if (!mcpState || mcpState.cards === 0 || mcpState.versionLines !== mcpState.cards || !mcpState.hasCheckButton) {
+      throw new Error(`MCP page did not render versions/cards: ${JSON.stringify(mcpState)}`);
+    }
+
+    await evaluate(`!document.querySelector('#mcp-grid button[data-act="config"]').click()`);
+    let modalReady = null;
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      modalReady = await evaluate(`(() => {
+        const modal = document.querySelector("#mcp-config-modal");
+        if (!modal || modal.classList.contains("hidden")) return null;
+        return {
+          title: document.querySelector("#mcp-config-title")?.textContent || "",
+          command: document.querySelector("#mcp-cfg-command")?.value || "",
+          hasNative: !document.querySelector("#mcp-cfg-native-wrap")?.classList.contains("hidden"),
+          saveButton: Boolean(document.querySelector("#btn-save-mcp-config")),
+          restartButton: Boolean(document.querySelector("#btn-save-restart-mcp")),
+          toast: document.querySelector("#toast")?.textContent || "",
+          configButtons: document.querySelectorAll('#mcp-grid button[data-act="config"]').length
+        };
+      })()`);
+      if (modalReady?.command && modalReady.saveButton && modalReady.restartButton) break;
+      await delay(150);
+    }
+    if (!modalReady || !modalReady.command || !modalReady.saveButton || !modalReady.restartButton) {
+      throw new Error(`MCP config modal did not open/populate: ${JSON.stringify(modalReady)} state=${JSON.stringify(mcpState)}`);
+    }
+    await evaluate(`document.querySelector("#btn-close-mcp-config")?.click()`);
+    await evaluate(`document.querySelector('#mcp-grid button[data-act="config"]')?.click()`);
+    let modalReady2 = null;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      modalReady2 = await evaluate(`(() => {
+        const modal = document.querySelector("#mcp-config-modal");
+        if (!modal || modal.classList.contains("hidden")) return null;
+        return { command: document.querySelector("#mcp-cfg-command")?.value || "" };
+      })()`);
+      if (modalReady2?.command) break;
+      await delay(100);
+    }
+    if (!modalReady2?.command) throw new Error("MCP config modal did not reopen for mounted card");
+    await evaluate(`document.querySelector("#btn-close-mcp-config")?.click()`);
 
     const errors = cdp.events
       .filter((event) => {
@@ -318,6 +410,7 @@ async function main() {
       JSON.stringify(
         {
           ok: true,
+          mode: "isolated",
           iframeSandbox: "allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads",
           browserErrors: 0,
           cspOrCorsBlocks: 0,
@@ -332,6 +425,8 @@ async function main() {
           },
           tabSwitch: tabAfter,
           refreshClick: refreshClicked,
+          advancedDetails: detailsDefault,
+          mcp: { ...mcpState, modal: modalReady, modalReopen: modalReady2 },
         },
         null,
         2,
