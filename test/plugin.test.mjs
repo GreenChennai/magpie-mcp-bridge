@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import http from "node:http";
 import { EventEmitter } from "node:events";
 import { parseDdnsGoYaml, parseCaddyfile, buildEndpointInfo, defaultConfig } from "../lib/config.mjs";
 import { generateDdnsGoYaml, DdnsManager } from "../lib/ddns.mjs";
@@ -116,6 +117,7 @@ test("HTTP server starts, enforces session token, and serves ping & UI", async (
     assert.ok(html.includes(srv.token));
     assert.ok(html.includes('href="./style.css"'));
     assert.ok(html.includes('src="./app.js"'));
+    assert.ok(!html.includes('type="module"'), "app.js must stay a classic script for opaque-origin frames");
   });
 });
 
@@ -125,19 +127,25 @@ test("Magpie service proxy paths, sandbox CORS preflight, and static assets work
   await withServer({ port }, async (srv) => {
     const root = await fetch(`${base}/_magpie/service/`);
     assert.equal(root.status, 200);
-    assert.ok(root.headers.get("content-security-policy")?.includes("default-src 'self'"));
+    const csp = root.headers.get("content-security-policy") || "";
+    assert.ok(csp.includes(`http://127.0.0.1:${port}`), "CSP must explicitly allow the loopback service origin");
+    assert.ok(csp.includes(`http://localhost:${port}`));
+    assert.ok(!csp.includes("default-src 'self';"), "bare 'self' CSP would block opaque-origin fetches");
     const html = await root.text();
     const token = (html.match(/name="mcp-bridge-token" content="([^"]+)"/) || [])[1];
     assert.equal(token, srv.token);
     assert.match(html, /<base href="\/_magpie\/service\/">/);
     assert.match(html, /href="\/_magpie\/service\/style.css"/);
     assert.match(html, /src="\/_magpie\/service\/app\.js"/);
-    assert.match(root.headers.get("content-security-policy") || "", /frame-ancestors \*/);
+    assert.match(csp, /frame-ancestors \*/);
     assert.equal((await fetch(`${base}/_magpie/service/style.css`)).status, 200);
-    assert.equal((await fetch(`${base}/_magpie/service/app.js`)).status, 200);
+    const appJs = await fetch(`${base}/_magpie/service/app.js`, { headers: { Origin: "null" } });
+    assert.equal(appJs.status, 200);
+    assert.equal(appJs.headers.get("access-control-allow-origin"), "null");
     const css = await fetch(`${base}/style.css`, { headers: { Origin: "null" } });
     assert.equal(css.status, 200);
     assert.equal(css.headers.get("content-type"), "text/css; charset=utf-8");
+    assert.equal(css.headers.get("access-control-allow-origin"), "null");
     const options = await fetch(`${base}/_magpie/service/api/status`, {
       method: "OPTIONS",
       headers: {
@@ -160,7 +168,124 @@ test("Magpie service proxy paths, sandbox CORS preflight, and static assets work
       headers: { "x-mcp-bridge-token": token, Origin: "https://evil.invalid" },
     });
     assert.equal(crossSite.status, 403);
+    // LAN `magpie web` proxy request: same-origin Host/Origin should pass and be
+    // reflected in both CORS and CSP for the served document.
+    const lanOrigin = "http://192.168.66.6:3425";
+    const lanRoot = await new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          path: "/",
+          method: "GET",
+          headers: { Host: "192.168.66.6:3425", Origin: lanOrigin },
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => { body += chunk; });
+          res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
+        },
+      );
+      request.on("error", reject);
+      request.end();
+    });
+    assert.equal(lanRoot.status, 200);
+    assert.equal(lanRoot.headers["access-control-allow-origin"], lanOrigin);
+    assert.ok((lanRoot.headers["content-security-policy"] || "").includes(lanOrigin));
+    const lanApi = await new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          path: "/api/ping",
+          method: "GET",
+          headers: { Host: "192.168.66.6:3425", Origin: lanOrigin },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve({ status: res.statusCode, headers: res.headers }));
+        },
+      );
+      request.on("error", reject);
+      request.end();
+    });
+    assert.equal(lanApi.status, 200);
+    assert.equal(lanApi.headers["access-control-allow-origin"], lanOrigin);
+    const lanCrossSite = await fetch(`${base}/api/status`, {
+      headers: {
+        "x-mcp-bridge-token": token,
+        Host: "192.168.66.6:3425",
+        Origin: "https://evil.invalid",
+      },
+    });
+    assert.equal(lanCrossSite.status, 403);
   });
+});
+
+test("config POST keeps old secrets only when the submitted secret is empty", async () => {
+  const port = 3496;
+  const base = `http://127.0.0.1:${port}`;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-config-post-"));
+  const oldData = process.env.MCP_BRIDGE_DATA_DIR;
+  try {
+    const dataDir = path.join(root, "data");
+    process.env.MCP_BRIDGE_DATA_DIR = dataDir;
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dataDir, "config.json"),
+      JSON.stringify({
+        cloudflare: { apiToken: "OLD_TEST_TOKEN_VALUE" },
+        gateway: { secretPath: "TEST_OLD_PATH", clientBearerToken: "OLD_TEST_BEARER", magpieCallerKey: "OLD_TEST_CALLER_KEY" },
+      }),
+      "utf8",
+    );
+    await withServer({ port }, async (srv) => {
+      const auth = { "x-mcp-bridge-token": srv.token, "content-type": "application/json" };
+      const before = await fetch(`${base}/api/config`, { headers: auth }).then((r) => r.json());
+      assert.equal(before.config.cloudflare.apiToken, "");
+      // Saving with empty secrets keeps the existing values.
+      const saved = await fetch(`${base}/api/config`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          config: {
+            ...before.config,
+            cloudflare: { ...before.config.cloudflare, apiToken: "" },
+            gateway: { ...before.config.gateway, secretPath: "", clientBearerToken: "", magpieCallerKey: "" },
+          },
+        }),
+      });
+      assert.equal(saved.status, 200);
+      let raw = JSON.parse(fs.readFileSync(path.join(dataDir, "config.json"), "utf8"));
+      assert.equal(raw.cloudflare.apiToken, "OLD_TEST_TOKEN_VALUE");
+      assert.equal(raw.gateway.secretPath, "TEST_OLD_PATH");
+      assert.equal(raw.gateway.clientBearerToken, "OLD_TEST_BEARER");
+      assert.equal(raw.gateway.magpieCallerKey, "OLD_TEST_CALLER_KEY");
+      // Saving with non-empty secrets replaces the old values.
+      const postNew = await fetch(`${base}/api/config`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          config: {
+            ...before.config,
+            cloudflare: { ...before.config.cloudflare, apiToken: "NEW_TEST_TOKEN_VALUE" },
+            gateway: { ...before.config.gateway, secretPath: "TEST_NEW_PATH", clientBearerToken: "NEW_TEST_BEARER", magpieCallerKey: "NEW_TEST_CALLER_KEY" },
+          },
+        }),
+      });
+      assert.equal(postNew.status, 200);
+      raw = JSON.parse(fs.readFileSync(path.join(dataDir, "config.json"), "utf8"));
+      assert.equal(raw.cloudflare.apiToken, "NEW_TEST_TOKEN_VALUE");
+      assert.equal(raw.gateway.secretPath, "TEST_NEW_PATH");
+      assert.equal(raw.gateway.clientBearerToken, "NEW_TEST_BEARER");
+      assert.equal(raw.gateway.magpieCallerKey, "NEW_TEST_CALLER_KEY");
+    });
+  } finally {
+    if (oldData === undefined) delete process.env.MCP_BRIDGE_DATA_DIR;
+    else process.env.MCP_BRIDGE_DATA_DIR = oldData;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("GET /api/config does not expose secrets, and /api/system/legacy is read-only", async () => {
