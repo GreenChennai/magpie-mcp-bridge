@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Magpie MCP Bridge</title>
+  <meta name="mcp-bridge-token" content="__SESSION_TOKEN__">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19v-7a8 8 0 0 1 16 0v7"/>
+            <path d="M8 19v-6a4 4 0 0 1 8 0v6"/>
+            <circle cx="12" cy="13" r="1.5" fill="currentColor" stroke="none"/>
+            <path d="M2 19h20"/>
+          </svg>
+        </div>
+        <div>
+          <h1>MCP Bridge</h1>
+          <p class="subtitle">IPv6 DDNS-GO · Cloudflare · Caddy 鉴权网关 · Magpie MCP 路由联动</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn btn-ghost" id="btn-import-local" title="自动扫描本机 ddns-go.yaml、Caddyfile 与 Magpie 密钥">导入本机配置</button>
+        <button class="btn btn-ghost" id="btn-refresh">刷新状态</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview">总览与服务控制</button>
+      <button class="tab" data-tab="settings">Cloudflare 与鉴权设置</button>
+      <button class="tab" data-tab="mcp">MCP 快捷部署与路由</button>
+      <button class="tab" data-tab="logs">实时日志</button>
+    </nav>
+
+    <main class="content">
+      <!-- TAB 1: OVERVIEW -->
+      <section class="panel active" id="panel-overview">
+        <div class="grid-3">
+          <div class="card stat-card">
+            <div class="card-head">
+              <span class="label">公网 IPv6 地址</span>
+              <span class="badge" id="badge-ipv6">检测中</span>
+            </div>
+            <div class="mono big-val" id="val-ipv6">—</div>
+            <div class="muted small" id="val-ipv6-src">等待探测…</div>
+          </div>
+
+          <div class="card stat-card">
+            <div class="card-head">
+              <span class="label">DDNS-GO 服务</span>
+              <span class="badge" id="badge-ddns">检查中</span>
+            </div>
+            <div class="small muted" id="val-ddns-info">PID: —</div>
+            <div class="btn-row">
+              <button class="btn btn-primary btn-sm" id="btn-ddns-start">启动</button>
+              <button class="btn btn-sm" id="btn-ddns-restart">重启</button>
+              <button class="btn btn-danger btn-sm" id="btn-ddns-stop">停止</button>
+              <button class="btn btn-ghost btn-sm hidden" id="btn-ddns-dl">自动下载</button>
+            </div>
+          </div>
+
+          <div class="card stat-card">
+            <div class="card-head">
+              <span class="label">Caddy 鉴权网关</span>
+              <span class="badge" id="badge-caddy">检查中</span>
+            </div>
+            <div class="small muted" id="val-caddy-info">PID: —</div>
+            <div class="btn-row">
+              <button class="btn btn-primary btn-sm" id="btn-caddy-start">启动</button>
+              <button class="btn btn-sm" id="btn-caddy-reload">重载</button>
+              <button class="btn btn-sm" id="btn-caddy-restart">重启</button>
+              <button class="btn btn-danger btn-sm" id="btn-caddy-stop">停止</button>
+              <button class="btn btn-ghost btn-sm hidden" id="btn-caddy-dl">自动下载</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card endpoint-card">
+          <div class="card-head">
+            <div>
+              <h2>云端 Agent 接入地址（默认适配 Google Gemini）</h2>
+              <p class="muted small">将下方地址直接填入 Gemini / Claude / Cursor 的自定义 MCP 服务器配置即可安全调用本机 Magpie 路由。</p>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-sm" id="btn-test-hub">测试本机 Hub 连通</button>
+              <button class="btn btn-primary btn-sm" id="btn-copy-url">复制 Endpoint</button>
+            </div>
+          </div>
+          <div class="endpoint-box">
+            <code id="val-endpoint-url">请先在「Cloudflare 与鉴权设置」中填写域名</code>
+          </div>
+          <div class="meta-pills" id="endpoint-pills"></div>
+          <div class="hub-test-result hidden" id="hub-test-result"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>客户端配置片段（其他 Agent 通用）</h2>
+              <p class="muted small">支持 Streamable HTTP MCP 的任意客户端均可直接使用。</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btn-copy-snippet">复制 JSON</button>
+          </div>
+          <pre class="code-block" id="val-client-snippet"></pre>
+        </div>
+      </section>
+
+      <!-- TAB 2: SETTINGS -->
+      <section class="panel" id="panel-settings">
+        <form id="settings-form" class="form-stack">
+          <div class="card">
+            <h2>1. Cloudflare 域名与 Token</h2>
+            <div class="grid-2">
+              <label class="field">
+                <span>Cloudflare API Token（需 Zone:DNS:Edit 权限）</span>
+                <div class="input-group">
+                  <input type="password" id="cf-token" placeholder="粘贴 Cloudflare API Token" autocomplete="off">
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-cf-token">显示</button>
+                  <button type="button" class="btn btn-sm" id="btn-verify-cf">校验</button>
+                </div>
+              </label>
+              <label class="field">
+                <span>主 MCP 绑定域名</span>
+                <input type="text" id="cf-domain" placeholder="输入你的 Cloudflare 托管子域名">
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field checkbox-field">
+                <input type="checkbox" id="cf-proxied" checked>
+                <span>开启 Cloudflare 代理（小黄云，推荐用于隐藏源站 IPv6 并启用 CF 边缘校验）</span>
+              </label>
+              <label class="field">
+                <span>附加同步域名（每行一个，可附带 proxied 参数）</span>
+                <textarea id="cf-extra-domains" rows="2" placeholder="可选，每行填写一个附加子域名"></textarea>
+              </label>
+            </div>
+            <div id="cf-verify-result" class="small muted"></div>
+          </div>
+
+          <div class="card">
+            <h2>2. 公网 IPv6 获取与 DDNS-GO 参数</h2>
+            <div class="grid-3">
+              <label class="field">
+                <span>IPv6 获取方式</span>
+                <select id="ddns-ipv6-mode">
+                  <option value="cmd">PowerShell/命令精准筛选（推荐 Windows）</option>
+                  <option value="netInterface">指定网卡自动读取</option>
+                  <option value="url">公网探测接口 (URL)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>网卡名称</span>
+                <div class="input-group">
+                  <select id="ddns-iface"></select>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-fill-win-cmd">生成筛选命令</button>
+                </div>
+              </label>
+              <label class="field">
+                <span>DDNS 同步间隔（秒）</span>
+                <input type="number" id="ddns-interval" min="30" max="86400" value="300">
+              </label>
+            </div>
+            <label class="field">
+              <span>自定义获取 IPv6 命令（cmd 模式生效）</span>
+              <input type="text" id="ddns-cmd" class="mono" placeholder="Get-NetIPAddress ...">
+            </label>
+            <div class="grid-2">
+              <label class="field">
+                <span>ddns-go 可执行文件路径</span>
+                <input type="text" id="ddns-bin" class="mono" placeholder="自动检测或点击下载">
+              </label>
+              <label class="field">
+                <span>ddns-go.yaml 配置路径</span>
+                <input type="text" id="ddns-yaml" class="mono">
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>3. Caddy 网关鉴权与 Magpie 路由联动</h2>
+            <div class="grid-2">
+              <label class="field">
+                <span>对外鉴权模式</span>
+                <select id="gw-auth-mode">
+                  <option value="hidden_path_cf">Gemini 默认：随机隐藏路径 + Cloudflare 边缘头校验（推荐）</option>
+                  <option value="hidden_path">直连模式：仅随机隐藏路径（未开小黄云时使用）</option>
+                  <option value="bearer">标准模式：Bearer Token Header 鉴权</option>
+                  <option value="strict">严格模式：隐藏路径 + CF 边缘头 + Bearer Token</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>TLS 证书模式</span>
+                <select id="gw-tls-mode">
+                  <option value="internal">tls internal（配合 Cloudflare SSL Full 模式，推荐）</option>
+                  <option value="auto">自动 ACME 证书（直连无代理时使用）</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>隐藏随机路径 (Secret Path)</span>
+                <div class="input-group">
+                  <input type="text" id="gw-secret-path" class="mono">
+                  <button type="button" class="btn btn-sm" id="btn-rotate-path">轮换路径</button>
+                </div>
+              </label>
+              <label class="field">
+                <span>客户端 Bearer Token（仅 Bearer/严格模式需要）</span>
+                <div class="input-group">
+                  <input type="password" id="gw-client-bearer" class="mono" placeholder="可选">
+                  <button type="button" class="btn btn-sm" id="btn-rotate-bearer">生成</button>
+                </div>
+              </label>
+            </div>
+            <div class="grid-3">
+              <label class="field">
+                <span>Magpie 网关地址</span>
+                <input type="text" id="gw-upstream" class="mono" placeholder="127.0.0.1:3425">
+              </label>
+              <label class="field">
+                <span>Magpie MCP 路由路径</span>
+                <input type="text" id="gw-hub-path" class="mono" placeholder="/mcp/magpie/hub">
+              </label>
+              <label class="field">
+                <span>Magpie Caller Key（自动识别）</span>
+                <input type="password" id="gw-caller-key" class="mono" placeholder="自动读取 Magpie Caller Key">
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>Caddy 可执行文件路径</span>
+                <input type="text" id="gw-caddy-bin" class="mono">
+              </label>
+              <label class="field">
+                <span>Caddyfile 路径</span>
+                <input type="text" id="gw-caddyfile" class="mono">
+              </label>
+            </div>
+          </div>
+
+          <div class="sticky-save">
+            <button type="button" class="btn btn-ghost" id="btn-preview-cfg">预览生成的配置</button>
+            <div class="btn-row">
+              <button type="submit" class="btn" id="btn-save-only">仅保存配置</button>
+              <button type="button" class="btn btn-primary" id="btn-save-apply">保存并热重载服务</button>
+            </div>
+          </div>
+        </form>
+
+        <div class="card hidden" id="preview-card">
+          <div class="card-head">
+            <h2>配置预览（敏感密钥已脱敏）</h2>
+            <button class="btn btn-ghost btn-sm" id="btn-close-preview">收起</button>
+          </div>
+          <div class="grid-2">
+            <div>
+              <div class="small muted mb-4">Caddyfile</div>
+              <pre class="code-block" id="preview-caddy"></pre>
+            </div>
+            <div>
+              <div class="small muted mb-4">ddns-go.yaml</div>
+              <pre class="code-block" id="preview-ddns"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: MCP CATALOG -->
+      <section class="panel" id="panel-mcp">
+        <div class="card router-banner">
+          <div>
+            <div class="card-head-inline">
+              <h2>Magpie MCP 路由联动</h2>
+              <span class="badge" id="badge-router">检测中</span>
+            </div>
+            <p class="muted small">所有一键部署的 MCP 均直接写入 Magpie Library 并挂载到 <code>/mcp/magpie/hub</code>，云端 Gemini 即可立即调用，无需独立维护多套配置。</p>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="btn-toggle-router">切换路由</button>
+            <button class="btn btn-primary btn-sm" id="btn-starter-pack">一键部署 Gemini 控机 5 件套</button>
+          </div>
+        </div>
+
+        <div class="runtime-bar" id="runtime-bar"></div>
+
+        <div class="cat-pills" id="cat-pills"></div>
+        <div class="mcp-grid" id="mcp-grid"></div>
+
+        <div class="card" id="extra-mcp-card">
+          <h2>Magpie 中已挂载的其他 MCP 服务</h2>
+          <p class="muted small">由 Magpie 插件或其他来源添加，同样通过同一个 MCP 路由对外提供服务。</p>
+          <div class="extra-list" id="extra-mcp-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: LOGS -->
+      <section class="panel" id="panel-logs">
+        <div class="card">
+          <div class="card-head">
+            <h2>DDNS-GO 与 Caddy 运行日志</h2>
+            <div class="btn-row">
+              <select id="log-filter">
+                <option value="all">全部服务</option>
+                <option value="ddns-go">仅 DDNS-GO</option>
+                <option value="caddy">仅 Caddy</option>
+              </select>
+              <button class="btn btn-sm" id="btn-refresh-logs">刷新日志</button>
+            </div>
+          </div>
+          <pre class="log-box" id="log-box">暂无日志</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
