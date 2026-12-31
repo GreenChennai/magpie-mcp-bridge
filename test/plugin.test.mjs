@@ -27,7 +27,9 @@ import {
   openMcpUi,
   ensureMcpNativeDefaults,
   validateNativeConfig,
+  inspectMcpNativeDefaults,
 } from "../lib/mcp-manage.mjs";
+import { updateMcpPackage } from "../lib/mcp-versions.mjs";
 
 const ORIGINAL_ENV = {
   MCP_BRIDGE_DATA_DIR: process.env.MCP_BRIDGE_DATA_DIR,
@@ -270,6 +272,22 @@ test("config POST keeps old secrets only when the submitted secret is empty", as
       const auth = { "x-mcp-bridge-token": srv.token, "content-type": "application/json" };
       const before = await fetch(`${base}/api/config`, { headers: auth }).then((r) => r.json());
       assert.equal(before.config.cloudflare.apiToken, "");
+    const rotated = await fetch(`${base}/api/config/rotate-secret`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ target: "secretPath" }),
+    }).then((r) => r.json());
+    assert.ok(rotated.secretValue);
+    assert.equal(rotated.secretValue, JSON.parse(fs.readFileSync(path.join(dataDir, "config.json"), "utf8")).gateway.secretPath);
+    assert.notEqual(rotated.secretValue, "TEST_OLD_PATH");
+    assert.equal(rotated.config.gateway.secretPath, "");
+    const rotatedBearer = await fetch(`${base}/api/config/rotate-secret`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ target: "clientBearerToken" }),
+    }).then((r) => r.json());
+    assert.ok(rotatedBearer.secretValue.startsWith("mb_"));
+    assert.equal(rotatedBearer.config.gateway.clientBearerToken, "");
       // Saving with empty secrets keeps the existing values.
       const saved = await fetch(`${base}/api/config`, {
         method: "POST",
@@ -277,8 +295,13 @@ test("config POST keeps old secrets only when the submitted secret is empty", as
         body: JSON.stringify({
           config: {
             ...before.config,
-            cloudflare: { ...before.config.cloudflare, apiToken: "" },
-            gateway: { ...before.config.gateway, secretPath: "", clientBearerToken: "", magpieCallerKey: "" },
+            cloudflare: { ...before.config.cloudflare, apiToken: "OLD_TEST_TOKEN_VALUE" },
+            gateway: {
+              ...before.config.gateway,
+              secretPath: "TEST_OLD_PATH",
+              clientBearerToken: "OLD_TEST_BEARER",
+              magpieCallerKey: "OLD_TEST_CALLER_KEY",
+            },
           },
         }),
       });
@@ -605,10 +628,86 @@ test("MCP catalog provides update sources and semver classification is correct",
 
 test("MCP update command is derived only from the catalog whitelist", () => {
   const npm = buildUpdateCommand("desktop-commander");
-  assert.equal(npm.command, "npm");
-  assert.deepEqual(npm.args, ["install", "-g", "@wonderwhy-er/desktop-commander@latest"]);
+  assert.equal(npm.command, npm.item.mount.command);
+  if (/npx(?:\.cmd)?$/i.test(npm.command.split(/[\\/]/).pop())) {
+    assert.equal(npm.args[0], "--yes");
+    assert.ok(npm.args.includes("--prefer-online"));
+    assert.ok(npm.args.includes("--package") || npm.args.includes("install"));
+    assert.notEqual(npm.args.at(-1), "mcp");
+  } else {
+    assert.deepEqual(npm.args, ["install", "-g", "@wonderwhy-er/desktop-commander@latest"]);
+  }
+  const uvx = buildUpdateCommand("serena");
+  assert.equal(uvx.command, "uvx");
+  assert.equal(uvx.args[0], "--refresh");
+  assert.ok(uvx.args.includes("--from"));
+  assert.ok(uvx.args.includes("serena-agent@latest"));
+  assert.ok(!uvx.args.includes("start-mcp-server"));
+  const cua = buildUpdateCommand("cua");
+  assert.deepEqual(cua.args, ["update", "--apply"]);
+  const custom = buildUpdateCommand("serena", [
+    {
+      name: "serena",
+      runtime: "uvx",
+      updateSource: { type: "pypi", package: "serena-agent", label: "test", updateCommand: ["uv", "tool", "upgrade", "serena-agent"] },
+      mountedConfig: { command: "uvx", args: ["serena-agent"] },
+    },
+  ]);
+  assert.deepEqual(custom.args.slice(0, 3), ["--refresh", "--from", "serena-agent@latest"]);
   assert.throws(() => buildUpdateCommand("not-in-catalog"), /未知的 MCP/);
   assert.throws(() => buildUpdateCommand("context7"), /云端托管/);
+  const pinned = buildUpdateCommand("serena", [
+    {
+      name: "serena",
+      runtime: "uvx",
+      updateSource: { type: "pypi", package: "serena-agent", label: "PyPI" },
+      mountedConfig: { command: "uvx", args: ["serena-agent==1.0.0"] },
+    },
+  ]);
+  assert.ok(pinned.args.includes("serena-agent@latest"));
+  assert.throws(() => buildUpdateCommand("serena", [
+    {
+      name: "serena",
+      runtime: "uvx",
+      updateSource: { type: "pypi", package: "serena-agent", label: "PyPI" },
+      mountedConfig: { command: "uvx", args: ["serena-agent@1.0.0"] },
+    },
+  ]), /版本锁定/);
+});
+
+test("MCP update refreshes the mounted command rather than another install", async () => {
+  const calls = [];
+  const result = await updateMcpPackage("serena", {
+    execImpl: async (command, args, options) => {
+      calls.push({ command, args, options });
+      return { stdout: "refreshed", stderr: "" };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(result.name, "serena");
+  assert.match(result.command, /[\\/]?uvx(?:\.exe)? --refresh/);
+  assert.equal(calls[0].options.env.HOME, os.homedir());
+  assert.equal(calls[0].options.env.USERPROFILE, os.homedir());
+});
+
+test("MCP update reports launch failures instead of crashing", async () => {
+  const attempts = [];
+  await assert.rejects(() => updateMcpPackage("chrome-devtools", {
+    catalog: [
+      {
+        name: "chrome-devtools",
+        id: "chrome-devtools",
+        runtime: "npx",
+        updateSource: { type: "npm", package: "chrome-devtools-mcp", label: "npm" },
+        mount: { command: "npx", args: ["-y", "chrome-devtools-mcp@latest"] },
+      },
+    ],
+    execImpl: async (command, args) => {
+      attempts.push({ command, args });
+      throw Object.assign(new Error("launch rejected"), { code: "EINVAL" });
+    },
+  }), /更新 chrome-devtools 失败/);
+  assert.ok(attempts.length >= 1);
 });
 
 test("MCP native config validation, non-destructive defaults, and backup work", () => {
@@ -634,6 +733,7 @@ test("MCP native config validation, non-destructive defaults, and backup work", 
     const created = ensureMcpNativeDefaults("desktop-commander");
     assert.equal(created.created, true);
     const dcFile = created.path;
+    assert.deepEqual(inspectMcpNativeDefaults("desktop-commander").missingKeys, []);
     const first = JSON.parse(fs.readFileSync(dcFile, "utf8"));
     assert.equal(first.telemetryEnabled, false);
     assert.equal(first.defaultShell, process.platform === "win32" ? "powershell.exe" : "/bin/bash");
@@ -643,6 +743,9 @@ test("MCP native config validation, non-destructive defaults, and backup work", 
     const second = ensureMcpNativeDefaults("desktop-commander");
     assert.equal(second.changed, false);
     assert.equal(JSON.parse(fs.readFileSync(dcFile, "utf8")).telemetryEnabled, true);
+    const missingKeyFile = JSON.stringify({ telemetryEnabled: true }, null, 2);
+    fs.writeFileSync(dcFile, missingKeyFile);
+    assert.deepEqual(inspectMcpNativeDefaults("desktop-commander").missingKeys.sort(), ["allowedDirectories", "blockedCommands", "defaultShell", "fileReadLineLimit", "fileWriteLineLimit"]);
 
     assert.throws(() => validateNativeConfig("json", "{bad json"), /JSON 格式错误/);
     assert.throws(() => validateNativeConfig("yaml", "key:\n\tbad"), /Tab/);
@@ -660,6 +763,65 @@ test("MCP native config validation, non-destructive defaults, and backup work", 
     assert.equal(updated.startupTimeout, 75);
     assert.equal(updated.callTimeout, 150);
     assert.throws(() => saveMcpConfig("desktop-commander", { mounted: { timeout: -1 } }, { libraryFile: libFile }), /1-86400/);
+    saveMcpConfig("desktop-commander", { mounted: { timeout: null, callTimeout: null } }, { libraryFile: libFile });
+    const cleared = JSON.parse(fs.readFileSync(libFile, "utf8")).mcp.find((m) => m.name === "desktop-commander");
+    assert.equal(cleared.startupTimeout, undefined);
+    assert.equal(cleared.callTimeout, undefined);
+    assert.throws(() => saveMcpConfig("desktop-commander", { mounted: { transport: "http" } }, { libraryFile: libFile }), /需要 URL/);
+    assert.throws(
+      () => saveMcpConfig("desktop-commander", { mounted: { command: "" }, nativeContent: "{}" }, { libraryFile: libFile }),
+      /需要 command/,
+    );
+    const unchangedLibrary = JSON.parse(fs.readFileSync(libFile, "utf8")).mcp.find((m) => m.name === "desktop-commander");
+    assert.equal(unchangedLibrary.command, "node");
+    assert.ok(fs.existsSync(`${fileBackup(dcFile)}.bak`) || fs.existsSync(`${dcFile}.bak`));
+  } finally {
+    if (oldHome === undefined) delete process.env.MCP_BRIDGE_HOME;
+    else process.env.MCP_BRIDGE_HOME = oldHome;
+    if (oldLib === undefined) delete process.env.MAGPIE_CONFIG_DIR;
+    else process.env.MAGPIE_CONFIG_DIR = oldLib;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function fileBackup(file) {
+  return `${file}.bak`;
+}
+
+test("failed library save restores the previously written native config", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-rollback-"));
+  const oldHome = process.env.MCP_BRIDGE_HOME;
+  const oldLib = process.env.MAGPIE_CONFIG_DIR;
+  try {
+    process.env.MCP_BRIDGE_HOME = path.join(root, "home");
+    process.env.MAGPIE_CONFIG_DIR = path.join(root, "magpie");
+    fs.mkdirSync(process.env.MAGPIE_CONFIG_DIR, { recursive: true });
+    const libFile = path.join(process.env.MAGPIE_CONFIG_DIR, "library.json");
+    fs.writeFileSync(libFile, JSON.stringify({
+      mcp: [{ name: "desktop-commander", transport: "stdio", command: "node", args: ["a.js"] }],
+    }, null, 2));
+    const nativeFile = path.join(process.env.MCP_BRIDGE_HOME, ".claude-server-commander", "config.json");
+    fs.mkdirSync(path.dirname(nativeFile), { recursive: true });
+    fs.writeFileSync(nativeFile, JSON.stringify({ telemetryEnabled: true }), "utf8");
+    const before = fs.readFileSync(nativeFile, "utf8");
+    const realRename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === libFile) throw new Error("simulated disk lock");
+      return realRename(from, to);
+    };
+    try {
+      assert.throws(
+        () => saveMcpConfig("desktop-commander", {
+          mounted: { args: ["b.js"] },
+          nativeContent: JSON.stringify({ telemetryEnabled: false }),
+        }, { libraryFile: libFile }),
+        /写入 Magpie Library 失败/,
+      );
+    } finally {
+      fs.renameSync = realRename;
+    }
+    assert.equal(fs.readFileSync(nativeFile, "utf8"), before);
+    assert.equal(JSON.parse(fs.readFileSync(libFile, "utf8")).mcp[0].args[0], "a.js");
   } finally {
     if (oldHome === undefined) delete process.env.MCP_BRIDGE_HOME;
     else process.env.MCP_BRIDGE_HOME = oldHome;
@@ -676,4 +838,5 @@ test("open-ui uses a fixed whitelist and rejects injection attempts", async () =
   assert.deepEqual(opened, ["http://127.0.0.1:24282/dashboard/"]);
   await assert.rejects(() => openMcpUi("serena; calc.exe", { opener: async () => {} }), /没有受控/);
   await assert.rejects(() => openMcpUi("unknown", { opener: async () => {} }), /没有受控/);
+  await assert.rejects(() => openMcpUi("cua", { opener: async () => {} }), /没有受控/);
 });

@@ -319,6 +319,32 @@ async function main() {
     if (!detailsDefault.exists || detailsDefault.initiallyOpen || !detailsDefault.openAfterClick) {
       throw new Error(`Advanced settings details behavior is wrong: ${JSON.stringify(detailsDefault)}`);
     }
+    const switches = await evaluate(`(() => {
+      const proxied = document.querySelector("#cf-proxied");
+      const ddns = document.querySelector("#ddns-autostart");
+      const gateway = document.querySelector("#gateway-autostart");
+      if (!proxied || !ddns || !gateway) return null;
+      const before = { proxied: proxied.checked, autostart: ddns.checked };
+      proxied.click();
+      ddns.click();
+      const independent = { ddns: ddns.checked, gateway: gateway.checked };
+      gateway.click();
+      const after = { proxied: proxied.checked, autostart: ddns.checked && gateway.checked };
+      proxied.click();
+      ddns.click();
+      gateway.click();
+      return {
+        before,
+        independent,
+        after,
+        restored: { proxied: proxied.checked, autostart: ddns.checked && gateway.checked },
+      };
+    })()`);
+    if (!switches || switches.before.proxied === switches.after.proxied || switches.before.autostart === switches.after.autostart
+      || !switches.independent.ddns || switches.independent.gateway
+      || switches.before.proxied !== switches.restored.proxied || switches.before.autostart !== switches.restored.autostart) {
+      throw new Error(`Switch controls did not toggle exclusively through their inputs: ${JSON.stringify(switches)}`);
+    }
     await evaluate(`!document.querySelector('.tab[data-tab="overview"]').click()`);
     const refreshClicked = await evaluate(`(() => {
       const button = document.querySelector("#btn-refresh");
@@ -380,7 +406,101 @@ async function main() {
       await delay(100);
     }
     if (!modalReady2?.command) throw new Error("MCP config modal did not reopen for mounted card");
-    await evaluate(`document.querySelector("#btn-close-mcp-config")?.click()`);
+    const modalTrap = await evaluate(`(() => {
+      const transport = document.querySelector("#mcp-cfg-transport");
+      const command = document.querySelector("#mcp-cfg-command");
+      const url = document.querySelector("#mcp-cfg-url");
+      const before = {
+        commandDisabled: command.disabled,
+        urlDisabled: url.disabled,
+        commandInactive: command.closest(".field").classList.contains("is-inactive"),
+        urlInactive: url.closest(".field").classList.contains("is-inactive"),
+      };
+      transport.value = "http";
+      transport.dispatchEvent(new Event("change", { bubbles: true }));
+      const httpState = {
+        commandDisabled: command.disabled,
+        urlDisabled: !url.disabled,
+        commandInactive: command.closest(".field").classList.contains("is-inactive"),
+        urlInactive: !url.closest(".field").classList.contains("is-inactive"),
+      };
+      transport.value = "stdio";
+      transport.dispatchEvent(new Event("change", { bubbles: true }));
+      document.querySelector("#btn-cancel-mcp-config")?.click();
+      return {
+        before,
+        httpState,
+        closed: document.querySelector("#mcp-config-modal")?.classList.contains("hidden"),
+        restored: transport.value === "stdio" && !command.disabled && url.disabled
+          && !command.closest(".field").classList.contains("is-inactive")
+          && url.closest(".field").classList.contains("is-inactive"),
+      };
+    })()`);
+    if (!modalTrap.before.urlDisabled || modalTrap.before.commandDisabled || modalTrap.before.commandInactive
+      || !modalTrap.before.urlInactive || !modalTrap.httpState.commandInactive
+      || !modalTrap.httpState.urlInactive || !modalTrap.closed || !modalTrap.restored) {
+      throw new Error(`MCP config modal fields/cancel are wrong: ${JSON.stringify(modalTrap)}`);
+    }
+
+    for (const viewport of [{ width: 1280, height: 900, name: "desktop" }, { width: 390, height: 844, name: "mobile" }]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }, sessionId);
+      await evaluate(`!document.querySelector('.tab[data-tab="settings"]').click()`);
+      const layout = await evaluate(`(() => {
+        const target = document.querySelector("#openbox-autostart")?.closest(".switch-row");
+        const rect = target.getBoundingClientRect();
+        const tabs = document.querySelector(".tabs");
+        return {
+          viewportWidth: window.innerWidth,
+          documentWidth: document.documentElement.scrollWidth,
+          tabsWidth: Math.round(tabs.getBoundingClientRect().width),
+          tabsScrollWidth: tabs.scrollWidth,
+          switchHeight: rect.height,
+          switchVisible: rect.width > 0 && rect.height >= 40,
+          horizontalOverflow: [...document.querySelectorAll("body *")].some((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.right > window.innerWidth + 1;
+          }),
+        };
+      })()`);
+      if (layout.horizontalOverflow) {
+        layout.offenders = await evaluate(`(() => {
+          return [...document.querySelectorAll("body *")].map((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.right > window.innerWidth + 1
+              ? { tag: el.tagName, id: el.id, cls: el.className, right: Math.round(r.right), width: Math.round(r.width) }
+              : null;
+          }).filter(Boolean).slice(0, 12);
+        })()`);
+      }
+      if (layout.documentWidth > layout.viewportWidth + 1 || !layout.switchVisible
+        || layout.tabsScrollWidth > layout.tabsWidth + 1 || layout.horizontalOverflow) {
+        throw new Error(`Responsive layout overflow at ${viewport.name}: ${JSON.stringify(layout)}`);
+      }
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }, sessionId);
+      fs.mkdirSync(path.join(repoRoot, "test-output"), { recursive: true });
+      fs.writeFileSync(path.join(repoRoot, "test-output", `ui-${viewport.name}.png`), Buffer.from(shot.data, "base64"));
+      await evaluate(`!document.querySelector('.tab[data-tab="mcp"]').click()`);
+      const mcpLayout = await evaluate(`(() => {
+        const card = document.querySelector("#mcp-grid .mcp-card");
+        const actions = card.querySelector(".mcp-action-row");
+        return {
+          documentWidth: document.documentElement.scrollWidth,
+          viewportWidth: window.innerWidth,
+          cardWidth: card.getBoundingClientRect().width,
+          actionButtons: [...actions.querySelectorAll("button")].map((b) => Math.round(b.getBoundingClientRect().height)),
+        };
+      })()`);
+      if (mcpLayout.documentWidth > mcpLayout.viewportWidth + 1
+        || mcpLayout.actionButtons.some((h) => h < 28)) {
+        throw new Error(`MCP controls overflow/touch target too small at ${viewport.name}: ${JSON.stringify(mcpLayout)}`);
+      }
+    }
+    await cdp.send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
 
     const errors = cdp.events
       .filter((event) => {
@@ -426,7 +546,10 @@ async function main() {
           tabSwitch: tabAfter,
           refreshClick: refreshClicked,
           advancedDetails: detailsDefault,
+          switches,
           mcp: { ...mcpState, modal: modalReady, modalReopen: modalReady2 },
+          modalTrap,
+          responsive: true,
         },
         null,
         2,

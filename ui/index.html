@@ -30,11 +30,11 @@
       </div>
     </header>
 
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="overview">总览与服务控制</button>
-      <button class="tab" data-tab="settings">Cloudflare 与鉴权设置</button>
-      <button class="tab" data-tab="mcp">MCP 快捷部署与路由</button>
-      <button class="tab" data-tab="logs">实时日志</button>
+    <nav class="tabs" role="tablist" aria-label="功能分区">
+      <button class="tab active" data-tab="overview" role="tab" aria-selected="true">总览与服务控制</button>
+      <button class="tab" data-tab="settings" role="tab" aria-selected="false">Cloudflare 与鉴权设置</button>
+      <button class="tab" data-tab="mcp" role="tab" aria-selected="false">MCP 快捷部署与路由</button>
+      <button class="tab" data-tab="logs" role="tab" aria-selected="false">实时日志</button>
     </nav>
 
     <main class="content">
@@ -58,7 +58,7 @@
             <div class="small muted" id="val-ddns-info">PID: —</div>
             <div class="small muted hidden" id="val-ddns-engine">运行时: —</div>
             <div class="small muted hidden" id="ws-ddns-error"></div>
-            <div class="btn-row">
+            <div class="btn-row service-actions">
               <button class="btn btn-primary btn-sm" id="btn-ddns-start">启动</button>
               <button class="btn btn-sm btn-accent hidden" id="btn-ddns-adopt">接管并重启为 Magpie 托管</button>
               <button class="btn btn-sm" id="btn-ddns-restart">重启</button>
@@ -75,7 +75,7 @@
             <div class="small muted" id="val-caddy-info">PID: —</div>
             <div class="small muted hidden" id="val-caddy-engine">运行时: —</div>
             <div class="small muted hidden" id="ws-caddy-error"></div>
-            <div class="btn-row">
+            <div class="btn-row service-actions">
               <button class="btn btn-primary btn-sm" id="btn-caddy-start">启动</button>
               <button class="btn btn-sm btn-accent hidden" id="btn-caddy-adopt">接管并重启为 Magpie 托管</button>
               <button class="btn btn-sm" id="btn-caddy-reload">重载</button>
@@ -148,9 +148,12 @@
                 <input type="text" id="cf-domain" placeholder="输入你的 Cloudflare 托管子域名">
               </label>
             </div>
-            <label class="field checkbox-field mt-8">
-              <input type="checkbox" id="openbox-autostart" checked>
-              <span>开箱即用托管（随 Magpie 自动启动并托管 DDNS-GO 与 Caddy；一键接管外部同类进程）</span>
+            <label class="switch-row mt-8">
+              <span>
+                <strong>开箱即用托管</strong>
+                <small>随 Magpie 自动启动 DDNS-GO 与 Caddy，并接管外部同类进程</small>
+              </span>
+              <span class="switch"><input type="checkbox" id="openbox-autostart" checked><span aria-hidden="true"></span></span>
             </label>
             <div class="btn-row mt-8">
               <button type="button" class="btn btn-primary" id="btn-openbox-save">保存并热重载服务</button>
@@ -170,9 +173,12 @@
           <div class="card advanced-inner">
             <h2>1. Cloudflare 域名与 Token</h2>
             <div class="grid-2">
-              <label class="field checkbox-field">
-                <input type="checkbox" id="cf-proxied" checked>
-                <span>开启 Cloudflare 代理（小黄云，推荐用于隐藏源站 IPv6 并启用 CF 边缘校验）</span>
+              <label class="switch-row">
+                <span>
+                  <strong>开启 Cloudflare 代理（小黄云）</strong>
+                  <small>隐藏源站 IPv6，并启用 CF 边缘校验</small>
+                </span>
+                <span class="switch"><input type="checkbox" id="cf-proxied" checked><span aria-hidden="true"></span></span>
               </label>
               <label class="field">
                 <span>附加同步域名（每行一个，可附带 proxied 参数）</span>
@@ -188,9 +194,12 @@
               <div class="mono small" id="runtime-dir-label">—</div>
               <p class="muted small">插件始终在此目录生成并运行独立的 <code>runtime/ddns-go.yaml</code>、<code>runtime/Caddyfile</code> 与证书存储；<code>D:\Tools</code> 仅可通过「导入本机配置」读取，绝不会被覆盖。</p>
             </div>
-            <label class="field checkbox-field mt-8">
-              <input type="checkbox" id="ddns-autostart">
-              <span>随 Magpie 插件启动自动托管 DDNS-GO（复制配置到插件 runtime，并接管已有同类进程）</span>
+            <label class="switch-row mt-8">
+              <span>
+                <strong>随 Magpie 启动自动托管 DDNS-GO</strong>
+                <small>只使用插件 runtime 配置，并接管外部同类进程</small>
+              </span>
+              <span class="switch"><input type="checkbox" id="ddns-autostart"><span aria-hidden="true"></span></span>
             </label>
             <div class="grid-3">
               <label class="field">
@@ -232,9 +241,9 @@
                 <span>插件内 DDNS 管理端口</span>
                 <input type="number" id="ddns-web-port" min="1024" max="65535" value="9876">
               </label>
-              <label class="field checkbox-field">
-                <input type="checkbox" id="ddns-disable-webui">
-                <span>禁用 DDNS-GO 本地 Web UI</span>
+              <label class="switch-row compact">
+                <span><strong>禁用 DDNS-GO 本地 Web UI</strong></span>
+                <span class="switch"><input type="checkbox" id="ddns-disable-webui"><span aria-hidden="true"></span></span>
               </label>
               <label class="field">
                 <span>DDNS 配置操作</span>
@@ -247,9 +256,12 @@
 
           <div class="card advanced-inner">
             <h2>3. Caddy 网关鉴权与 Magpie 路由联动</h2>
-            <label class="field checkbox-field">
-              <input type="checkbox" id="gateway-autostart">
-              <span>随 Magpie 插件启动自动托管 Caddy 网关（仅在配置完整时启动；会接管已有同类进程）</span>
+            <label class="switch-row">
+              <span>
+                <strong>随 Magpie 启动自动托管 Caddy 网关</strong>
+                <small>仅在配置完整时启动，并接管已有同类进程</small>
+              </span>
+              <span class="switch"><input type="checkbox" id="gateway-autostart"><span aria-hidden="true"></span></span>
             </label>
             <div class="grid-2">
               <label class="field">
@@ -369,6 +381,10 @@
 
         <div class="runtime-bar" id="runtime-bar"></div>
 
+        <div class="catalog-toolbar">
+          <p class="muted small">更新会刷新当前挂载命令实际使用的版本；保存配置前会自动备份。</p>
+          <span class="badge" id="mcp-summary">—</span>
+        </div>
         <div class="cat-pills" id="cat-pills"></div>
         <div class="mcp-grid" id="mcp-grid"></div>
 
@@ -427,16 +443,16 @@
           </label>
           <label class="field">
             <span>HTTP URL</span>
-            <input type="text" id="mcp-cfg-url" class="mono" placeholder="http transport 使用">
+            <input type="text" id="mcp-cfg-url" class="mono" placeholder="http transport 使用" disabled>
           </label>
         </div>
         <label class="field">
           <span>Command</span>
-          <input type="text" id="mcp-cfg-command" class="mono">
+          <input type="text" id="mcp-cfg-command" class="mono" disabled>
         </label>
         <label class="field">
           <span>Args（每行一个参数）</span>
-          <textarea id="mcp-cfg-args" rows="4" class="mono"></textarea>
+          <textarea id="mcp-cfg-args" rows="4" class="mono" disabled></textarea>
         </label>
         <label class="field">
           <span>Env（JSON 键值对象）</span>
@@ -449,6 +465,8 @@
         <div class="small status-note" id="mcp-cfg-status"></div>
       </div>
       <div class="modal-foot">
+        <button class="btn btn-ghost" id="btn-cancel-mcp-config" type="button">取消</button>
+        <span class="modal-foot-spacer"></span>
         <button class="btn" id="btn-save-mcp-config" type="button">仅保存配置</button>
         <button class="btn btn-primary" id="btn-save-restart-mcp" type="button">保存并重启 MCP</button>
       </div>

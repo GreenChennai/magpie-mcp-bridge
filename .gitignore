@@ -9,3 +9,4 @@ ddns-go.yaml
 Caddyfile
 config.local.json
 dist/
+test-output/

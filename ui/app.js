@@ -42,8 +42,24 @@ function toast(msg, ms = 3200) {
   const el = $("toast");
   el.textContent = msg;
   el.classList.add("show");
+  el.setAttribute("role", "status");
   clearTimeout(toast._t);
   toast._t = setTimeout(() => el.classList.remove("show"), ms);
+}
+
+function setBusy(button, busy, busyLabel = "处理中…") {
+  if (!button) return;
+  if (busy) {
+    if (!button.dataset.label) button.dataset.label = button.textContent.trim();
+    button.textContent = busyLabel;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+  } else {
+    if (button.dataset.label) button.textContent = button.dataset.label;
+    delete button.dataset.label;
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
 }
 
 async function api(path, opts = {}) {
@@ -67,9 +83,13 @@ async function api(path, opts = {}) {
 // Tabs
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+    document.querySelectorAll(".tab").forEach((t) => {
+      t.classList.remove("active");
+      t.setAttribute("aria-selected", "false");
+    });
     document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
+    btn.setAttribute("aria-selected", "true");
     $(`panel-${btn.dataset.tab}`)?.classList.add("active");
     if (btn.dataset.tab === "logs") loadLogs();
     if (btn.dataset.tab === "mcp") loadMcp();
@@ -99,6 +119,32 @@ function renderStatus() {
   if (s.runtimeDir) $("runtime-dir-label").textContent = s.runtimeDir;
   renderLegacyState(s.legacySummary);
   renderEndpoint();
+  renderServiceActions(s);
+}
+
+function renderServiceActions(s) {
+  const setState = (button, show) => {
+    if (!button) return;
+    button.classList.toggle("hidden", !show);
+    button.disabled = !show || state.busy;
+  };
+  const running = (service) => Boolean(service?.running);
+  const ddns = s.ddns || {};
+  const caddy = s.caddy || {};
+  setState($("btn-ddns-start"), !running(ddns));
+  setState($("btn-ddns-stop"), running(ddns));
+  setState($("btn-ddns-restart"), running(ddns));
+  if ($("btn-ddns-stop")) $("btn-ddns-stop").title = ddns.managed ? "停止由插件托管的 DDNS-GO" : "检测到外部进程时不会直接停止，请先接管";
+  setState($("btn-ddns-adopt"), running(ddns) && (ddns.externalPids || []).length > 0);
+  setState($("btn-ddns-dl"), !ddns.binaryFound);
+  setState($("btn-caddy-start"), !running(caddy));
+  setState($("btn-caddy-stop"), running(caddy));
+  setState($("btn-caddy-restart"), running(caddy));
+  setState($("btn-caddy-reload"), running(caddy));
+  if ($("btn-caddy-stop")) $("btn-caddy-stop").title = caddy.managed ? "停止由插件托管的 Caddy" : "检测到外部进程时不会直接停止，请先接管";
+  if ($("btn-caddy-reload")) $("btn-caddy-reload").title = caddy.managed ? "热重载当前托管的 Caddy 配置" : "外部 Caddy 不能被本插件重载，请先接管";
+  setState($("btn-caddy-adopt"), running(caddy) && (caddy.externalPids || []).length > 0);
+  setState($("btn-caddy-dl"), !caddy.binaryFound);
 }
 
 function renderEngine(key, service, runtime) {
@@ -131,11 +177,7 @@ function renderEngine(key, service, runtime) {
   engine.classList.toggle("hidden", !runtime);
   downloadBtn.classList.toggle("hidden", Boolean(service.binaryFound));
 
-  const canAdopt = externalCount > 0 || (service.managed && externalCount > 0);
-  adoptBtn.classList.toggle("hidden", !canAdopt);
-  adoptBtn.title = externalCount
-    ? `将停止 PID ${service.externalPids.join(", ")} 并改用插件 runtime 配置后，由 Magpie 托管重新启动`
-    : "";
+  adoptBtn.title = externalCount ? `将停止 PID ${service.externalPids.join(", ")} 并改用插件 runtime 配置后重新启动` : "";
 
   const message = service.lastError || service.message || "";
   errBox.textContent = message;
@@ -261,8 +303,7 @@ function populateSettingsForm() {
 }
 
 function readSettingsForm() {
-  const openbox = $("openbox-autostart");
-  const autoStart = openbox ? openbox.checked : Boolean($("ddns-autostart").checked && $("gateway-autostart").checked);
+  const autoStart = Boolean($("ddns-autostart").checked && $("gateway-autostart").checked);
   const extraDomains = $("cf-extra-domains")
     .value.split(/\r?\n/)
     .map((s) => s.trim())
@@ -320,6 +361,7 @@ function renderMcp() {
   rBadge.textContent = m.routerEnabled ? "路由已开启 (/mcp/magpie/hub)" : "路由未开启";
   rBadge.className = `badge ${m.routerEnabled ? "ok" : "warn"}`;
   $("btn-toggle-router").textContent = m.routerEnabled ? "关闭路由" : "开启 Magpie MCP 路由";
+  $("btn-toggle-router").classList.toggle("btn-danger", m.routerEnabled);
 
   // Runtimes
   const rt = m.runtimes || {};
@@ -351,6 +393,7 @@ function renderMcp() {
 
   // Grid
   const filtered = state.activeCat === "all" ? m.items : m.items.filter((i) => i.category === state.activeCat);
+  $("mcp-summary").textContent = `${filtered.length} 个服务 · ${filtered.filter((i) => i.mounted).length} 个已挂载`;
   $("mcp-grid").innerHTML = filtered
     .map((item) => {
       const srcBadge =
@@ -358,6 +401,13 @@ function renderMcp() {
           ? `<span class="badge accent">Magpie 市场自带</span>`
           : `<span class="badge warn">本地一键部署</span>`;
       const coreBadge = item.starterPack ? `<span class="badge ok">Gemini 控机核心</span>` : "";
+      const nativeHint = item.nativeConfig?.supported
+        ? item.nativeConfig.exists
+          ? item.nativeConfig.missingKeys?.length
+            ? `<div class="small status-note warn">本地原生配置缺少 ${escapeHtml(item.nativeConfig.missingKeys.join(", "))}，保存配置时会补齐</div>`
+            : `<div class="small muted">本地原生配置已就绪</div>`
+          : `<div class="small status-note warn">本地原生配置尚未创建，首次保存配置时会创建</div>`
+        : "";
       const statusBadge = item.mounted
         ? item.enabled
           ? `<span class="badge ok">已挂载路由</span>`
@@ -398,13 +448,11 @@ function renderMcp() {
           </button>
           ${manageButtons}
           <button class="btn btn-danger btn-sm" data-act="remove" data-name="${escapeHtml(item.name)}">移除</button>
-          ${updateButton}
         `
         : `
           <button class="btn btn-primary btn-sm" data-act="install" data-id="${escapeHtml(item.id)}">
             ${item.source === "local-deploy" ? "一键部署并挂载" : "挂载到路由"}
           </button>
-          ${updateButton}
         `;
 
       return `
@@ -421,10 +469,14 @@ function renderMcp() {
               <span class="badge">${escapeHtml(item.runtime)}</span>
             </div>
             ${versionMeta}
+            ${nativeHint}
           </div>
           <div class="mcp-actions">
-            <span class="mono small muted">${escapeHtml(item.name)}</span>
-            <div class="btn-row">${actionButtons}</div>
+            <div class="mcp-id-row">
+              <span class="mono small muted">${escapeHtml(item.name)}</span>
+              ${updateButton}
+            </div>
+            <div class="btn-row mcp-action-row">${actionButtons}</div>
           </div>
         </div>
       `;
@@ -434,13 +486,17 @@ function renderMcp() {
   $("mcp-grid").querySelectorAll("button[data-act]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const act = btn.dataset.act;
-      btn.disabled = true;
+      setBusy(btn, true);
       try {
         if (act === "install") {
           toast(`正在部署并挂载 ${btn.dataset.id}，请稍候…`, 6000);
           const res = await api("/api/mcp/install", { method: "POST", body: { id: btn.dataset.id } });
           state.mcp = res.overview;
-          toast(`${btn.dataset.id} 已挂载到 Magpie MCP 路由`);
+          if (res.result?.status === "failed") {
+            toast(`${btn.dataset.id} 未挂载成功：${res.result.error}`, 7000);
+          } else {
+            toast(`${btn.dataset.id} 已挂载到 Magpie MCP 路由`);
+          }
         } else if (act === "toggle") {
           const enable = btn.dataset.enable === "true";
           const res = await api("/api/mcp/toggle", { method: "POST", body: { name: btn.dataset.name, enabled: enable } });
@@ -476,7 +532,7 @@ function renderMcp() {
       } catch (err) {
         toast(`操作失败: ${err.message}`, 5000);
       } finally {
-        btn.disabled = false;
+        if (document.body.contains(btn)) setBusy(btn, false);
       }
     });
   });
@@ -543,7 +599,19 @@ async function openMcpConfig(name) {
     $("mcp-cfg-native").value = "";
   }
   $("mcp-cfg-status").textContent = "";
+  $("mcp-cfg-status").className = "small status-note";
+  syncMcpConfigFields();
   $("mcp-config-modal").classList.remove("hidden");
+}
+
+function syncMcpConfigFields() {
+  const isHttp = $("mcp-cfg-transport").value === "http";
+  $("mcp-cfg-url").disabled = !isHttp;
+  $("mcp-cfg-command").disabled = isHttp;
+  $("mcp-cfg-args").disabled = isHttp;
+  $("mcp-cfg-url").closest(".field")?.classList.toggle("is-inactive", !isHttp);
+  $("mcp-cfg-command").closest(".field")?.classList.toggle("is-inactive", isHttp);
+  $("mcp-cfg-args").closest(".field")?.classList.toggle("is-inactive", isHttp);
 }
 
 function closeMcpConfig() {
@@ -576,8 +644,8 @@ async function submitMcpConfig(restart) {
   if (!$("mcp-cfg-native-wrap").classList.contains("hidden")) {
     body.nativeContent = $("mcp-cfg-native").value;
   }
-  $("btn-save-mcp-config").disabled = true;
-  $("btn-save-restart-mcp").disabled = true;
+  setBusy($("btn-save-mcp-config"), true, "保存中…");
+  setBusy($("btn-save-restart-mcp"), true, restart ? "保存并重启中…" : "保存中…");
   const targetName = editingMcpName;
   try {
     await api("/api/mcp/config", { method: "POST", body });
@@ -592,8 +660,8 @@ async function submitMcpConfig(restart) {
     $("mcp-cfg-status").textContent = `保存失败: ${err.message}`;
     $("mcp-cfg-status").className = "small status-note err";
   } finally {
-    $("btn-save-mcp-config").disabled = false;
-    $("btn-save-restart-mcp").disabled = false;
+    setBusy($("btn-save-mcp-config"), false);
+    setBusy($("btn-save-restart-mcp"), false);
   }
 }
 
@@ -653,6 +721,11 @@ async function loadLogs() {
 }
 
 async function runServiceAction(url, label, body) {
+  const button = currentActionKey ? document.querySelector(`[data-action-key="${currentActionKey}"]`) : null;
+  const priorBusy = state.busy;
+  state.busy = true;
+  renderServiceActions(state.status || {});
+  setBusy(button, true, `正在${label}…`);
   try {
     toast(`正在${label}…`);
     const res = await api(url, { method: "POST", body });
@@ -662,6 +735,10 @@ async function runServiceAction(url, label, body) {
   } catch (err) {
     await loadStatus().catch(() => {});
     toast(`${label}失败: ${err.message}`, 5000);
+  } finally {
+    state.busy = priorBusy;
+    setBusy(button, false);
+    renderServiceActions(state.status || {});
   }
 }
 
@@ -695,18 +772,31 @@ $("btn-import-local").addEventListener("click", async () => {
   }
 });
 
-$("btn-ddns-start").addEventListener("click", () => runServiceAction("/api/ddns/start", "启动 DDNS-GO"));
-$("btn-ddns-stop").addEventListener("click", () => runServiceAction("/api/ddns/stop", "停止 DDNS-GO"));
-$("btn-ddns-restart").addEventListener("click", () => runServiceAction("/api/ddns/restart", "重启 DDNS-GO"));
-$("btn-ddns-adopt").addEventListener("click", () => runServiceAction("/api/ddns/adopt", "接管 DDNS-GO"));
-$("btn-ddns-dl").addEventListener("click", () => runServiceAction("/api/ddns/download", "下载 DDNS-GO"));
-
-$("btn-caddy-start").addEventListener("click", () => runServiceAction("/api/caddy/start", "启动 Caddy"));
-$("btn-caddy-stop").addEventListener("click", () => runServiceAction("/api/caddy/stop", "停止 Caddy"));
-$("btn-caddy-restart").addEventListener("click", () => runServiceAction("/api/caddy/restart", "重启 Caddy"));
-$("btn-caddy-reload").addEventListener("click", () => runServiceAction("/api/caddy/reload", "热重载 Caddy"));
-$("btn-caddy-adopt").addEventListener("click", () => runServiceAction("/api/caddy/adopt", "接管 Caddy"));
-$("btn-caddy-dl").addEventListener("click", () => runServiceAction("/api/caddy/download", "下载 Caddy"));
+const SERVICE_ACTIONS = [
+  ["btn-ddns-start", "/api/ddns/start", "启动 DDNS-GO"],
+  ["btn-ddns-stop", "/api/ddns/stop", "停止 DDNS-GO"],
+  ["btn-ddns-restart", "/api/ddns/restart", "重启 DDNS-GO"],
+  ["btn-ddns-adopt", "/api/ddns/adopt", "接管 DDNS-GO"],
+  ["btn-ddns-dl", "/api/ddns/download", "下载 DDNS-GO"],
+  ["btn-caddy-start", "/api/caddy/start", "启动 Caddy"],
+  ["btn-caddy-stop", "/api/caddy/stop", "停止 Caddy"],
+  ["btn-caddy-restart", "/api/caddy/restart", "重启 Caddy"],
+  ["btn-caddy-reload", "/api/caddy/reload", "热重载 Caddy"],
+  ["btn-caddy-adopt", "/api/caddy/adopt", "接管 Caddy"],
+  ["btn-caddy-dl", "/api/caddy/download", "下载 Caddy"],
+];
+let currentActionKey = "";
+for (const [id, url, label] of SERVICE_ACTIONS) {
+  const button = $(id);
+  button.dataset.actionKey = id;
+  button.title = label;
+  button.addEventListener("click", async () => {
+    if (state.busy) return;
+    currentActionKey = id;
+    await runServiceAction(url, label);
+    currentActionKey = "";
+  });
+}
 
 $("btn-copy-artifacts").addEventListener("click", async () => {
   try {
@@ -725,16 +815,36 @@ $("btn-copy-artifacts").addEventListener("click", async () => {
   }
 });
 
+async function copyText(text, successMessage) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand("copy");
+      textarea.remove();
+      if (!copied) throw new Error("浏览器不允许自动复制");
+    }
+    toast(successMessage);
+  } catch (err) {
+    toast(`复制失败，请手动选择文本复制：${err.message}`, 5000);
+  }
+}
+
 $("btn-copy-url").addEventListener("click", async () => {
   const txt = state.status?.endpoint?.url;
   if (!txt) return toast("请先配置域名");
-  await navigator.clipboard.writeText(txt);
-  toast("已复制 Endpoint URL");
+  await copyText(txt, "已复制 Endpoint URL");
 });
 
 $("btn-copy-snippet").addEventListener("click", async () => {
-  await navigator.clipboard.writeText($("val-client-snippet").textContent);
-  toast("已复制客户端 JSON 配置");
+  await copyText($("val-client-snippet").textContent, "已复制客户端 JSON 配置");
 });
 
 $("btn-test-hub").addEventListener("click", async () => {
@@ -778,28 +888,38 @@ $("btn-verify-cf").addEventListener("click", async () => {
 });
 
 $("btn-fill-win-cmd").addEventListener("click", async () => {
-  const res = await api("/api/ipv6/probe", {
-    method: "POST",
-    body: { netInterface: $("ddns-iface").value },
-  });
-  if (res.recommendedCmd) {
-    $("ddns-cmd").value = res.recommendedCmd;
-    $("ddns-ipv6-mode").value = "cmd";
-    toast("已填入当前网卡的 Windows IPv6 优选命令");
+  const button = $("btn-fill-win-cmd");
+  setBusy(button, true, "生成中…");
+  try {
+    const res = await api("/api/ipv6/probe", {
+      method: "POST",
+      body: { netInterface: $("ddns-iface").value },
+    });
+    if (res.recommendedCmd) {
+      $("ddns-cmd").value = res.recommendedCmd;
+      $("ddns-ipv6-mode").value = "cmd";
+      toast("已填入当前网卡的 Windows IPv6 优选命令");
+    } else {
+      toast("未获取到推荐命令，请检查网卡选择", 4500);
+    }
+  } catch (err) {
+    toast(`生成命令失败: ${err.message}`, 5000);
+  } finally {
+    setBusy(button, false);
   }
 });
 
 $("btn-rotate-path").addEventListener("click", async () => {
   const res = await api("/api/config/rotate-secret", { method: "POST", body: { target: "secretPath" } });
   state.config = res.config;
-  $("gw-secret-path").value = res.config.gateway.secretPath;
+  $("gw-secret-path").value = res.secretValue || "";
   toast("已生成新随机路径（请点击「保存并热重载服务」生效）");
 });
 
 $("btn-rotate-bearer").addEventListener("click", async () => {
   const res = await api("/api/config/rotate-secret", { method: "POST", body: { target: "clientBearerToken" } });
   state.config = res.config;
-  $("gw-client-bearer").value = res.config.gateway.clientBearerToken;
+  $("gw-client-bearer").value = res.secretValue || "";
   toast("已生成新 Bearer Token");
 });
 
@@ -862,10 +982,15 @@ $("btn-check-updates").addEventListener("click", async () => {
 });
 
 $("btn-close-mcp-config").addEventListener("click", closeMcpConfig);
+$("btn-cancel-mcp-config").addEventListener("click", closeMcpConfig);
+$("mcp-cfg-transport").addEventListener("change", syncMcpConfigFields);
 $("btn-save-mcp-config").addEventListener("click", () => submitMcpConfig(false));
 $("btn-save-restart-mcp").addEventListener("click", () => submitMcpConfig(true));
 $("mcp-config-modal").addEventListener("click", (e) => {
   if (e.target === $("mcp-config-modal")) closeMcpConfig();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("mcp-config-modal").classList.contains("hidden")) closeMcpConfig();
 });
 
 $("btn-starter-pack").addEventListener("click", async () => {
@@ -877,8 +1002,8 @@ $("btn-starter-pack").addEventListener("click", async () => {
     state.mcp = res.overview;
     renderMcp();
     await loadStatus();
-    const okCount = res.results.filter((r) => r.status !== "error").length;
-    const errItems = res.results.filter((r) => r.status === "error");
+    const errItems = res.results.filter((r) => r.status === "error" || r.detail?.status === "failed");
+    const okCount = res.results.length - errItems.length;
     toast(
       errItems.length
         ? `完成 ${okCount}/${res.results.length}，失败项：${errItems.map((e) => e.id).join(", ")}`
