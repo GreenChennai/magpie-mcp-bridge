@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Magpie MCP Bridge</title>
   <meta name="mcp-bridge-token" content="__SESSION_TOKEN__">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <div class="app">
@@ -56,8 +56,11 @@
               <span class="badge" id="badge-ddns">检查中</span>
             </div>
             <div class="small muted" id="val-ddns-info">PID: —</div>
+            <div class="small muted hidden" id="val-ddns-engine">运行时: —</div>
+            <div class="small muted hidden" id="ws-ddns-error"></div>
             <div class="btn-row">
               <button class="btn btn-primary btn-sm" id="btn-ddns-start">启动</button>
+              <button class="btn btn-sm btn-accent hidden" id="btn-ddns-adopt">接管并重启为 Magpie 托管</button>
               <button class="btn btn-sm" id="btn-ddns-restart">重启</button>
               <button class="btn btn-danger btn-sm" id="btn-ddns-stop">停止</button>
               <button class="btn btn-ghost btn-sm hidden" id="btn-ddns-dl">自动下载</button>
@@ -70,8 +73,11 @@
               <span class="badge" id="badge-caddy">检查中</span>
             </div>
             <div class="small muted" id="val-caddy-info">PID: —</div>
+            <div class="small muted hidden" id="val-caddy-engine">运行时: —</div>
+            <div class="small muted hidden" id="ws-caddy-error"></div>
             <div class="btn-row">
               <button class="btn btn-primary btn-sm" id="btn-caddy-start">启动</button>
+              <button class="btn btn-sm btn-accent hidden" id="btn-caddy-adopt">接管并重启为 Magpie 托管</button>
               <button class="btn btn-sm" id="btn-caddy-reload">重载</button>
               <button class="btn btn-sm" id="btn-caddy-restart">重启</button>
               <button class="btn btn-danger btn-sm" id="btn-caddy-stop">停止</button>
@@ -96,6 +102,18 @@
           </div>
           <div class="meta-pills" id="endpoint-pills"></div>
           <div class="hub-test-result hidden" id="hub-test-result"></div>
+        </div>
+
+        <div class="card hidden" id="legacy-card">
+          <div class="card-head">
+            <div>
+              <h2>Phase 2 遗留托管检测（只读）</h2>
+              <p class="muted small">检测到独立运行的系统服务或计划任务。插件不会自动删除或停用它们；请制定切换窗口后手工迁移，避免中断正在使用的连接。</p>
+            </div>
+            <span class="badge warn" id="badge-legacy">检测中</span>
+          </div>
+          <div class="small" id="legacy-summary"></div>
+          <pre class="code-block" id="legacy-details"></pre>
         </div>
 
         <div class="card">
@@ -144,6 +162,15 @@
 
           <div class="card">
             <h2>2. 公网 IPv6 获取与 DDNS-GO 参数</h2>
+            <div class="callout">
+              <strong>托管运行目录（插件独立）</strong>
+              <div class="mono small" id="runtime-dir-label">—</div>
+              <p class="muted small">插件始终在此目录生成并运行独立的 <code>runtime/ddns-go.yaml</code>、<code>runtime/Caddyfile</code> 与证书存储；<code>D:\Tools</code> 仅可通过「导入本机配置」读取，绝不会被覆盖。</p>
+            </div>
+            <label class="field checkbox-field mt-8">
+              <input type="checkbox" id="ddns-autostart">
+              <span>随 Magpie 插件启动自动托管 DDNS-GO（复制配置到插件 runtime，并接管已有同类进程）</span>
+            </label>
             <div class="grid-3">
               <label class="field">
                 <span>IPv6 获取方式</span>
@@ -175,14 +202,34 @@
                 <input type="text" id="ddns-bin" class="mono" placeholder="自动检测或点击下载">
               </label>
               <label class="field">
-                <span>ddns-go.yaml 配置路径</span>
+                <span>ddns-go.yaml 托管路径（固定在插件 runtime）</span>
                 <input type="text" id="ddns-yaml" class="mono">
+              </label>
+            </div>
+            <div class="grid-3">
+              <label class="field">
+                <span>插件内 DDNS 管理端口</span>
+                <input type="number" id="ddns-web-port" min="1024" max="65535" value="9876">
+              </label>
+              <label class="field checkbox-field">
+                <input type="checkbox" id="ddns-disable-webui">
+                <span>禁用 DDNS-GO 本地 Web UI</span>
+              </label>
+              <label class="field">
+                <span>DDNS 配置操作</span>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm" id="btn-copy-artifacts">把本机配置兼容复制到 runtime</button>
+                </div>
               </label>
             </div>
           </div>
 
           <div class="card">
             <h2>3. Caddy 网关鉴权与 Magpie 路由联动</h2>
+            <label class="field checkbox-field">
+              <input type="checkbox" id="gateway-autostart">
+              <span>随 Magpie 插件启动自动托管 Caddy 网关（仅在配置完整时启动；会接管已有同类进程）</span>
+            </label>
             <div class="grid-2">
               <label class="field">
                 <span>对外鉴权模式</span>
@@ -237,8 +284,18 @@
                 <input type="text" id="gw-caddy-bin" class="mono">
               </label>
               <label class="field">
-                <span>Caddyfile 路径</span>
+                <span>Caddyfile 托管路径（固定在插件 runtime）</span>
                 <input type="text" id="gw-caddyfile" class="mono">
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>Caddy Admin 监听地址</span>
+                <input type="text" id="gw-admin-addr" class="mono" placeholder="127.0.0.1:2019">
+              </label>
+              <label class="field">
+                <span>Caddy 证书存储目录（固定在插件 runtime）</span>
+                <input type="text" id="gw-storage-dir" class="mono">
               </label>
             </div>
           </div>
@@ -319,6 +376,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>

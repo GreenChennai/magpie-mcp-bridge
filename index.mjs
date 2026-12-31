@@ -5,6 +5,7 @@
 import { startServer } from "./lib/server.mjs";
 
 let started = null;
+let activeServer = null;
 
 function start(options) {
   if (!started) {
@@ -13,6 +14,7 @@ function start(options) {
       port: Number.isFinite(port) && port > 0 ? port : 3489,
     })
       .then((info) => {
+        activeServer = info;
         if (info?.listening) {
           console.log(`[magpie-mcp-bridge] listening on http://127.0.0.1:${info.port}`);
         }
@@ -26,10 +28,18 @@ function start(options) {
   return started;
 }
 
+async function stop() {
+  if (activeServer?.cleanup) await activeServer.cleanup();
+  activeServer = null;
+  started = null;
+}
+
 export default {
   id: "magpie-mcp-bridge",
   server: async (_input, options) => {
     await start(options);
     return {};
   },
+  stop,
+  cleanup: stop,
 };

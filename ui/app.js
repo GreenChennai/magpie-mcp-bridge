@@ -1,5 +1,11 @@
 const TOKEN = document.querySelector('meta[name="mcp-bridge-token"]')?.content || "";
 const qs = new URLSearchParams(location.search);
+const APP_BASE_URL = new URL(".", document.baseURI || location.href);
+const API_BASE = new URL("api/", APP_BASE_URL).href;
+
+function apiUrl(path) {
+  return API_BASE + String(path || "").replace(/^\/+/, "").replace(/^api\//, "");
+}
 
 // Apply Magpie theme & design tokens passed from page/boot.js
 (() => {
@@ -41,13 +47,14 @@ function toast(msg, ms = 3200) {
 }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     method: opts.method || "GET",
     headers: {
       "Content-Type": "application/json",
       "x-mcp-bridge-token": TOKEN,
     },
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    cache: "no-store",
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -87,25 +94,108 @@ function renderStatus() {
     $("val-ipv6-src").textContent = "请检查宽带 IPv6 或网卡设置";
   }
 
-  // DDNS-GO
-  const dBadge = $("badge-ddns");
-  dBadge.textContent = s.ddns.running ? "运行中" : "已停止";
-  dBadge.className = `badge ${s.ddns.running ? "ok" : "warn"}`;
-  $("val-ddns-info").textContent = s.ddns.binaryFound
-    ? `PID: ${s.ddns.pid || "—"} · ${s.ddns.managed ? "插件托管" : s.ddns.running ? "系统外部运行" : "就绪"}`
-    : "未找到 ddns-go 二进制文件";
-  $("btn-ddns-dl").classList.toggle("hidden", s.ddns.binaryFound);
+  renderEngine("ddns", s.ddns, s.runtime);
+  renderEngine("caddy", s.caddy, s.runtime);
+  if (s.runtimeDir) $("runtime-dir-label").textContent = s.runtimeDir;
+  renderLegacyState(s.legacySummary);
+  renderEndpoint();
+}
 
-  // Caddy
-  const cBadge = $("badge-caddy");
-  cBadge.textContent = s.caddy.running ? "运行中" : "已停止";
-  cBadge.className = `badge ${s.caddy.running ? "ok" : "warn"}`;
-  $("val-caddy-info").textContent = s.caddy.binaryFound
-    ? `PID: ${s.caddy.pid || "—"} · ${s.caddy.managed ? "插件托管" : s.caddy.running ? "系统外部运行" : "就绪"}`
-    : "未找到 caddy 二进制文件";
-  $("btn-caddy-dl").classList.toggle("hidden", s.caddy.binaryFound);
+function renderEngine(key, service, runtime) {
+  const isDdns = key === "ddns";
+  const badge = $(isDdns ? "badge-ddns" : "badge-caddy");
+  const info = $(isDdns ? "val-ddns-info" : "val-caddy-info");
+  const engine = $(isDdns ? "val-ddns-engine" : "val-caddy-engine");
+  const errBox = $(isDdns ? "ws-ddns-error" : "ws-caddy-error");
+  const adoptBtn = $(isDdns ? "btn-ddns-adopt" : "btn-caddy-adopt");
+  const downloadBtn = $(isDdns ? "btn-ddns-dl" : "btn-caddy-dl");
+  if (!service) return;
 
-  // Endpoint
+  const externalCount = (service.externalPids || []).length;
+  const coexistence = Boolean(service.coexistence);
+  let label = "已停止";
+  let cls = "warn";
+  if (service.running) {
+    label = service.managed && (externalCount || coexistence) ? "混合运行" : service.managed ? "Magpie 托管" : "外部运行";
+    cls = service.managed && !externalCount && !coexistence ? "ok" : "warn";
+  }
+  badge.textContent = label;
+  badge.className = `badge ${cls}`;
+
+  const parts = [];
+  if (service.managed) parts.push(`托管 PID ${service.managedPid || service.pid || "—"}`);
+  if (externalCount) parts.push(`外部 PID ${service.externalPids.join(", ")}`);
+  if (!parts.length && service.binaryFound) parts.push("就绪");
+  info.textContent = service.binaryFound ? parts.join(" · ") : `未找到 ${isDdns ? "ddns-go" : "caddy"} 二进制文件`;
+  engine.textContent = runtime ? `运行时: ${runtime}` : "";
+  engine.classList.toggle("hidden", !runtime);
+  downloadBtn.classList.toggle("hidden", Boolean(service.binaryFound));
+
+  const canAdopt = externalCount > 0 || (service.managed && externalCount > 0);
+  adoptBtn.classList.toggle("hidden", !canAdopt);
+  adoptBtn.title = externalCount
+    ? `将停止 PID ${service.externalPids.join(", ")} 并改用插件 runtime 配置后，由 Magpie 托管重新启动`
+    : "";
+
+  const message = service.lastError || service.message || "";
+  errBox.textContent = message;
+  errBox.className = `small status-note ${service.lastError ? "err" : "warn"} ${message ? "" : "hidden"}`;
+}
+
+function renderLegacyState(summary) {
+  if (!summary) return;
+  const card = $("legacy-card");
+  const badge = $("badge-legacy");
+  card.classList.remove("hidden");
+  if (summary.pending) {
+    badge.textContent = "后台检测中";
+    badge.className = "badge";
+    $("legacy-summary").textContent = "遗留托管检测在后台执行，不会阻塞页面和配置加载。";
+    return;
+  }
+  badge.textContent = summary.detected ? "发现独立托管" : "未发现";
+  badge.className = `badge ${summary.detected ? "warn" : "ok"}`;
+  $("legacy-summary").textContent = summary.detected
+    ? `独立治理项 ${summary.labels.join(" · ")}`
+    : "未检测到独立的 ddns-go / caddy 服务、计划任务或进程";
+}
+
+async function loadLegacyDetails() {
+  try {
+    const legacy = await api("/system/legacy");
+    const lines = [];
+    for (const svc of legacy.services || []) {
+      lines.push(`[Windows 服务] ${svc.name} | ${svc.state} | ${svc.startMode} | ${svc.startName} | PID ${svc.processId || "—"}`);
+      lines.push(`  ${svc.pathName}`);
+    }
+    for (const task of legacy.scheduledTasks || []) {
+      lines.push(`[计划任务] ${task.taskPath || "\\"}${task.taskName} | ${task.state} | ${task.runLevel || ""}`);
+      lines.push(`  ${task.actions}`);
+    }
+    for (const [name, list] of Object.entries(legacy.processes || {})) {
+      for (const proc of list) {
+        lines.push(`[进程] ${name} PID ${proc.pid} | 父 PID ${proc.parentPid || "—"} | 身份 ${proc.owner || "未知"}`);
+        lines.push(`  ${proc.commandLine}`);
+      }
+    }
+    for (const warning of legacy.warnings || []) lines.push(`[检测警告] ${warning}`);
+    $("legacy-details").textContent = lines.length ? lines.join("\n") : "无独立托管条目";
+    renderLegacyState({
+      detected: Boolean(legacy.legacyDetected),
+      labels: [
+        ...(legacy.services || []).map((x) => `service:${x.name}`),
+        ...(legacy.scheduledTasks || []).map((x) => `task:${x.taskName}`),
+        ...Object.values(legacy.processes || {}).flat().map((x) => `pid:${x.pid}`),
+      ],
+    });
+  } catch (err) {
+    $("legacy-details").textContent = `检测失败: ${err.message}`;
+  }
+}
+/* endpoint */
+function renderEndpoint() {
+  const s = state.status;
+  if (!s) return;
   const ep = s.endpoint || {};
   $("val-endpoint-url").textContent = ep.url || "请先在「Cloudflare 与鉴权设置」中填写域名";
   const pills = [];
@@ -138,9 +228,12 @@ function populateSettingsForm() {
 
   $("ddns-ipv6-mode").value = cfg.ddns?.ipv6Mode || "cmd";
   $("ddns-interval").value = cfg.ddns?.intervalSeconds || 300;
+  $("ddns-autostart").checked = Boolean(cfg.ddns?.autoStart);
   $("ddns-cmd").value = cfg.ddns?.cmd || "";
   $("ddns-bin").value = cfg.ddns?.binaryPath || "";
   $("ddns-yaml").value = cfg.ddns?.configPath || "";
+  $("ddns-web-port").value = cfg.ddns?.webPort || 9876;
+  $("ddns-disable-webui").checked = cfg.ddns?.disableWebUI !== false;
 
   // Populate interfaces
   const ifaceSelect = $("ddns-iface");
@@ -153,6 +246,7 @@ function populateSettingsForm() {
 
   $("gw-auth-mode").value = cfg.gateway?.authMode || "hidden_path_cf";
   $("gw-tls-mode").value = cfg.gateway?.tlsMode || "internal";
+  $("gateway-autostart").checked = Boolean(cfg.gateway?.autoStart);
   $("gw-secret-path").value = cfg.gateway?.secretPath || "";
   $("gw-client-bearer").value = cfg.gateway?.clientBearerToken || "";
   $("gw-upstream").value = cfg.gateway?.magpieUpstream || "127.0.0.1:3425";
@@ -160,6 +254,8 @@ function populateSettingsForm() {
   $("gw-caller-key").value = cfg.gateway?.magpieCallerKey || "";
   $("gw-caddy-bin").value = cfg.gateway?.caddyBinaryPath || "";
   $("gw-caddyfile").value = cfg.gateway?.caddyfilePath || "";
+  $("gw-admin-addr").value = cfg.gateway?.caddyAdminAddr || "127.0.0.1:2019";
+  $("gw-storage-dir").value = cfg.gateway?.caddyStorageDir || "";
 }
 
 function readSettingsForm() {
@@ -176,14 +272,19 @@ function readSettingsForm() {
       extraDomains,
     },
     ddns: {
+      autoStart: $("ddns-autostart").checked,
       ipv6Mode: $("ddns-ipv6-mode").value,
       netInterface: $("ddns-iface").value,
       intervalSeconds: Number($("ddns-interval").value) || 300,
       cmd: $("ddns-cmd").value.trim(),
       binaryPath: $("ddns-bin").value.trim(),
       configPath: $("ddns-yaml").value.trim(),
+      probeUrls: state.config?.ddns?.probeUrls || "https://myip6.ipip.net,https://speed.neu6.edu.cn/getIP.php,https://v6.ident.me",
+      webPort: Number($("ddns-web-port").value) || 9876,
+      disableWebUI: $("ddns-disable-webui").checked,
     },
     gateway: {
+      autoStart: $("gateway-autostart").checked,
       authMode: $("gw-auth-mode").value,
       tlsMode: $("gw-tls-mode").value,
       secretPath: $("gw-secret-path").value.trim(),
@@ -193,6 +294,8 @@ function readSettingsForm() {
       magpieCallerKey: $("gw-caller-key").value.trim(),
       caddyBinaryPath: $("gw-caddy-bin").value.trim(),
       caddyfilePath: $("gw-caddyfile").value.trim(),
+      caddyAdminAddr: $("gw-admin-addr").value.trim() || "127.0.0.1:2019",
+      caddyStorageDir: $("gw-storage-dir").value.trim(),
     },
   };
 }
@@ -347,6 +450,36 @@ async function loadConfig() {
   const res = await api("/api/config");
   state.config = res.config;
   populateSettingsForm();
+  scheduleLegacyDetails(res.legacySummary);
+}
+
+let legacyDetailsStarted = false;
+
+function scheduleLegacyDetails(summary) {
+  if (legacyDetailsStarted) return;
+  if (!summary?.pending) {
+    legacyDetailsStarted = true;
+    void loadLegacyDetails();
+    return;
+  }
+  let attempts = 0;
+  const timer = setInterval(async () => {
+    attempts += 1;
+    if (legacyDetailsStarted || attempts > 40) {
+      clearInterval(timer);
+      return;
+    }
+    try {
+      const latest = await api("/api/config");
+      if (!latest.legacySummary?.pending) {
+        clearInterval(timer);
+        legacyDetailsStarted = true;
+        void loadLegacyDetails();
+      }
+    } catch {
+      clearInterval(timer);
+    }
+  }, 2000);
 }
 
 async function loadMcp() {
@@ -363,13 +496,15 @@ async function loadLogs() {
   $("log-box").textContent = lines.length ? lines.join("\n") : "暂无运行日志（若服务由系统外部启动，重启为插件托管后即可在此实时查看日志）";
 }
 
-async function runServiceAction(url, label) {
+async function runServiceAction(url, label, body) {
   try {
     toast(`正在${label}…`);
-    await api(url, { method: "POST" });
+    const res = await api(url, { method: "POST", body });
     await loadStatus();
-    toast(`${label}完成`);
+    const note = res.message || res.status?.message || res.error || "";
+    toast(note ? `${label}：${note}` : `${label}完成`, note ? 5500 : 3200);
   } catch (err) {
+    await loadStatus().catch(() => {});
     toast(`${label}失败: ${err.message}`, 5000);
   }
 }
@@ -386,7 +521,11 @@ $("btn-import-local").addEventListener("click", async () => {
     state.config = res.config;
     populateSettingsForm();
     await loadStatus();
-    toast(res.imported?.length ? `已导入 ${res.imported.length} 份本机配置` : "未发现额外本机配置文件，已同步 Magpie 密钥");
+    toast(
+      res.imported?.length
+        ? `已兼容读取 ${res.imported.length} 份本机配置，并生成插件 runtime 独立配置`
+        : "未发现额外本机配置文件，已同步 Magpie 密钥",
+    );
   } catch (err) {
     toast(`导入失败: ${err.message}`, 5000);
   }
@@ -395,13 +534,32 @@ $("btn-import-local").addEventListener("click", async () => {
 $("btn-ddns-start").addEventListener("click", () => runServiceAction("/api/ddns/start", "启动 DDNS-GO"));
 $("btn-ddns-stop").addEventListener("click", () => runServiceAction("/api/ddns/stop", "停止 DDNS-GO"));
 $("btn-ddns-restart").addEventListener("click", () => runServiceAction("/api/ddns/restart", "重启 DDNS-GO"));
+$("btn-ddns-adopt").addEventListener("click", () => runServiceAction("/api/ddns/adopt", "接管 DDNS-GO"));
 $("btn-ddns-dl").addEventListener("click", () => runServiceAction("/api/ddns/download", "下载 DDNS-GO"));
 
 $("btn-caddy-start").addEventListener("click", () => runServiceAction("/api/caddy/start", "启动 Caddy"));
 $("btn-caddy-stop").addEventListener("click", () => runServiceAction("/api/caddy/stop", "停止 Caddy"));
 $("btn-caddy-restart").addEventListener("click", () => runServiceAction("/api/caddy/restart", "重启 Caddy"));
 $("btn-caddy-reload").addEventListener("click", () => runServiceAction("/api/caddy/reload", "热重载 Caddy"));
+$("btn-caddy-adopt").addEventListener("click", () => runServiceAction("/api/caddy/adopt", "接管 Caddy"));
 $("btn-caddy-dl").addEventListener("click", () => runServiceAction("/api/caddy/download", "下载 Caddy"));
+
+$("btn-copy-artifacts").addEventListener("click", async () => {
+  try {
+    const res = await api("/api/config/import-local", { method: "POST" });
+    state.config = res.config;
+    populateSettingsForm();
+    await loadStatus();
+    toast(
+      res.imported?.length
+        ? `已兼容读取 ${res.imported.length} 份本机配置，并生成插件 runtime 独立配置`
+        : "未发现额外本机配置；已同步 Magpie 密钥并生成独立 runtime 配置",
+      5000,
+    );
+  } catch (err) {
+    toast(`兼容复制失败: ${err.message}`, 5000);
+  }
+});
 
 $("btn-copy-url").addEventListener("click", async () => {
   const txt = state.status?.endpoint?.url;
@@ -487,7 +645,8 @@ async function saveForm(applyServices) {
     const res = await api("/api/config", { method: "POST", body: { config, applyServices } });
     state.config = res.config;
     await loadStatus();
-    toast(applyServices ? `已保存并应用：${(res.actions || []).join(" · ")}` : "配置已保存");
+    const details = (res.actions || []).join(" · ");
+    toast(applyServices ? `已保存并应用${details ? `：${details}` : "（服务未运行，配置将在启动或自动托管时生效）"}` : "配置已保存", 5000);
   } catch (err) {
     toast(`保存失败: ${err.message}`, 5000);
   }

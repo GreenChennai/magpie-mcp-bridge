@@ -247,6 +247,28 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .input-group { display: flex; gap: 6px; align-items: center; }
 .input-group > input, .input-group > select { flex: 1; min-width: 0; }
 
+.callout {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 11px 13px;
+  margin-bottom: 10px;
+}
+.callout p { margin: 4px 0 0; }
+.mt-8 { margin-top: 8px; }
+.btn-accent {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+.status-note {
+  margin-top: 6px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.status-note.err { color: var(--danger); }
+.status-note.warn { color: var(--warn); }
+
 .sticky-save {
   display: flex;
   align-items: center;
