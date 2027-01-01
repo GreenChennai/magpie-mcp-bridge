@@ -381,6 +381,29 @@ async function main() {
     if (!mcpState || mcpState.cards === 0 || mcpState.versionLines !== mcpState.cards || !mcpState.hasCheckButton || !mcpState.hasSshCard) {
       throw new Error(`MCP page did not render versions/cards: ${JSON.stringify(mcpState)}`);
     }
+    const mcpFilters = await evaluate(`(() => {
+      const search = document.querySelector("#mcp-search");
+      const all = document.querySelector('#mcp-status-filters [data-status="all"]');
+      const total = document.querySelectorAll("#mcp-grid .mcp-card").length;
+      if (!search || !all) return { ok: false };
+      search.value = "ssh";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      const searchCards = [...document.querySelectorAll("#mcp-grid .mcp-card")];
+      const searchOk = searchCards.length > 0 && searchCards.every((card) => /ssh/i.test(card.textContent));
+      search.value = "";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      const mounted = document.querySelector('#mcp-status-filters [data-status="mounted"]');
+      const updates = document.querySelector('#mcp-status-filters [data-status="updates"]');
+      mounted.click();
+      const mountedOk = [...document.querySelectorAll("#mcp-grid .mcp-card")].every((card) => /已挂载路由|已暂停/.test(card.textContent));
+      updates.click();
+      const updatesOk = [...document.querySelectorAll("#mcp-grid .mcp-card")].every((card) => /有更新/.test(card.textContent));
+      all.click();
+      return { ok: searchOk && mountedOk && updatesOk, total, restored: document.querySelectorAll("#mcp-grid .mcp-card").length };
+    })()`);
+    if (!mcpFilters.ok || mcpFilters.restored !== mcpFilters.total) {
+      throw new Error(`MCP search/status filters failed: ${JSON.stringify(mcpFilters)}`);
+    }
 
     // Deterministic rendering checks for the version line and update button rules.
     const versionDisplay = await evaluate(`(() => {
@@ -577,6 +600,16 @@ async function main() {
       fs.mkdirSync(path.join(repoRoot, "test-output"), { recursive: true });
       fs.writeFileSync(path.join(repoRoot, "test-output", `ui-${viewport.name}.png`), Buffer.from(shot.data, "base64"));
       await evaluate(`!document.querySelector('.tab[data-tab="mcp"]').click()`);
+      if (viewport.name === "desktop") {
+        await delay(100);
+        const mcpShot = await cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }, sessionId);
+        fs.writeFileSync(path.join(repoRoot, "test-output", "ui-mcp.png"), Buffer.from(mcpShot.data, "base64"));
+        await evaluate(`!document.querySelector('.tab[data-tab="overview"]').click()`);
+        await delay(100);
+        const overviewShot = await cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }, sessionId);
+        fs.writeFileSync(path.join(repoRoot, "test-output", "ui-overview.png"), Buffer.from(overviewShot.data, "base64"));
+        await evaluate(`!document.querySelector('.tab[data-tab="mcp"]').click()`);
+      }
       const mcpLayout = await evaluate(`(() => {
         const card = document.querySelector("#mcp-grid .mcp-card");
         const actions = card.querySelector(".mcp-action-row");
@@ -652,6 +685,7 @@ async function main() {
           switches,
           mcp: { ...mcpState, modal: modalReady, modalReopen: modalReady2 },
           versionDisplay,
+          mcpFilters,
           mountedVersions,
           modalTrap,
           responsive: true,

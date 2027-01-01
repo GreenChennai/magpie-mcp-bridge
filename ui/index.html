@@ -25,15 +25,19 @@
         </div>
       </div>
       <div class="topbar-actions">
+        <div class="summary-pills" aria-label="服务摘要">
+          <span class="summary-pill"><i class="status-dot" id="dot-router"></i><span id="summary-router">路由检查中</span></span>
+          <span class="summary-pill"><i class="status-dot" id="dot-mcp"></i><span id="summary-mcp">MCP —</span></span>
+        </div>
         <button class="btn btn-ghost" id="btn-import-local" title="自动扫描本机 ddns-go.yaml、Caddyfile 与 Magpie 密钥">导入本机配置</button>
-        <button class="btn btn-ghost" id="btn-refresh">刷新状态</button>
+        <button class="btn btn-ghost" id="btn-refresh"><span class="btn-icon" aria-hidden="true">&#8635;</span>刷新状态</button>
       </div>
     </header>
 
     <nav class="tabs" role="tablist" aria-label="功能分区">
       <button class="tab active" data-tab="overview" role="tab" aria-selected="true">总览与服务控制</button>
       <button class="tab" data-tab="settings" role="tab" aria-selected="false">Cloudflare 与鉴权设置</button>
-      <button class="tab" data-tab="mcp" role="tab" aria-selected="false">MCP 快捷部署与路由</button>
+      <button class="tab" data-tab="mcp" role="tab" aria-selected="false">MCP 快捷部署与路由 <span class="tab-count" id="tab-mcp-count"></span></button>
       <button class="tab" data-tab="logs" role="tab" aria-selected="false">实时日志</button>
     </nav>
 
@@ -46,7 +50,7 @@
               <span class="label">公网 IPv6 地址</span>
               <span class="badge" id="badge-ipv6">检测中</span>
             </div>
-            <div class="mono big-val" id="val-ipv6">—</div>
+            <div class="mono big-val skeleton-text" id="val-ipv6">—</div>
             <div class="muted small" id="val-ipv6-src">等待探测…</div>
           </div>
 
@@ -55,7 +59,7 @@
               <span class="label">DDNS-GO 服务</span>
               <span class="badge" id="badge-ddns">检查中</span>
             </div>
-            <div class="small muted" id="val-ddns-info">PID: —</div>
+            <div class="small muted skeleton-text" id="val-ddns-info">PID: —</div>
             <div class="small muted hidden" id="val-ddns-engine">运行时: —</div>
             <div class="small muted hidden" id="ws-ddns-error"></div>
             <div class="btn-row service-actions">
@@ -72,7 +76,7 @@
               <span class="label">Caddy 鉴权网关</span>
               <span class="badge" id="badge-caddy">检查中</span>
             </div>
-            <div class="small muted" id="val-caddy-info">PID: —</div>
+            <div class="small muted skeleton-text" id="val-caddy-info">PID: —</div>
             <div class="small muted hidden" id="val-caddy-engine">运行时: —</div>
             <div class="small muted hidden" id="ws-caddy-error"></div>
             <div class="btn-row service-actions">
@@ -116,16 +120,18 @@
           <pre class="code-block" id="legacy-details"></pre>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2>客户端配置片段（其他 Agent 通用）</h2>
-              <p class="muted small">支持 Streamable HTTP MCP 的任意客户端均可直接使用。</p>
-            </div>
+        <details class="card snippet-card" id="client-snippet">
+          <summary class="card-head">
+            <span>
+              <strong>客户端配置片段（其他 Agent 通用）</strong>
+              <span class="muted small">支持 Streamable HTTP MCP 的任意客户端均可直接使用。</span>
+            </span>
+          </summary>
+          <div class="btn-row snippet-actions">
             <button class="btn btn-ghost btn-sm" id="btn-copy-snippet">复制 JSON</button>
           </div>
           <pre class="code-block" id="val-client-snippet"></pre>
-        </div>
+        </details>
       </section>
 
       <!-- TAB 2: SETTINGS -->
@@ -386,6 +392,17 @@
           <span class="badge" id="mcp-summary">—</span>
         </div>
         <div class="cat-pills" id="cat-pills"></div>
+        <div class="catalog-tools">
+          <label class="search-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+            <input id="mcp-search" type="search" placeholder="搜索 MCP 名称、描述或包名…" autocomplete="off">
+          </label>
+          <div class="status-filters" id="mcp-status-filters" aria-label="安装状态筛选">
+            <button class="cat-pill active" data-status="all">全部</button>
+            <button class="cat-pill" data-status="mounted">已挂载</button>
+            <button class="cat-pill" data-status="updates">有更新</button>
+          </div>
+        </div>
         <div class="mcp-grid" id="mcp-grid"></div>
 
         <div class="card" id="extra-mcp-card">
@@ -399,7 +416,10 @@
       <section class="panel" id="panel-logs">
         <div class="card">
           <div class="card-head">
-            <h2>DDNS-GO 与 Caddy 运行日志</h2>
+            <div>
+              <h2>DDNS-GO 与 Caddy 运行日志</h2>
+              <p class="muted small">实时服务输出，集中查看最近 200 条记录。</p>
+            </div>
             <div class="btn-row">
               <select id="log-filter">
                 <option value="all">全部服务</option>
@@ -407,8 +427,13 @@
                 <option value="caddy">仅 Caddy</option>
               </select>
               <button class="btn btn-sm" id="btn-refresh-logs">刷新日志</button>
+              <button class="btn btn-sm" id="btn-copy-logs">复制日志</button>
             </div>
           </div>
+          <label class="search-box log-search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+            <input id="log-search" type="search" placeholder="筛选日志关键词…" autocomplete="off">
+          </label>
           <pre class="log-box" id="log-box">暂无日志</pre>
         </div>
       </section>

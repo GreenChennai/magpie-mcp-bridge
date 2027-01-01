@@ -35,6 +35,10 @@ let state = {
   config: null,
   mcp: null,
   activeCat: "all",
+  activeStatus: "all",
+  mcpSearch: "",
+  loadedAt: { status: 0, mcp: 0 },
+  loading: { status: null, mcp: null },
   busy: false,
 };
 
@@ -80,6 +84,27 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function renderSummary() {
+  const status = state.status;
+  const mcp = state.mcp;
+  const router = status?.routerEnabled ?? mcp?.routerEnabled;
+  const routerEl = $("dot-router");
+  if (routerEl) {
+    routerEl.className = `status-dot ${router === undefined ? "" : router ? "ok" : "warn"}`;
+    $("summary-router").textContent = router === undefined ? "路由检查中" : router ? "路由已开启" : "路由已关闭";
+  }
+  const mounted = status?.mountedMcpCount ?? (mcp
+    ? mcp.items.filter((item) => item.enabled).length + (mcp.extraMounted || []).filter((item) => item.enabled).length
+    : undefined);
+  const mcpDot = $("dot-mcp");
+  if (mcpDot) mcpDot.className = `status-dot ${mounted === undefined ? "" : mounted > 0 ? "ok" : "off"}`;
+  if ($("summary-mcp") && mounted !== undefined) $("summary-mcp").textContent = `${mounted} 个 MCP 在线`;
+  if ($("tab-mcp-count") && mcp) {
+    const activeMounted = mcp.items.filter((item) => item.enabled).length + (mcp.extraMounted || []).filter((item) => item.enabled).length;
+    $("tab-mcp-count").textContent = `${activeMounted}/${mcp.items.length + (mcp.extraMounted || []).length}`;
+  }
+}
+
 // Tabs
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -92,7 +117,13 @@ document.querySelectorAll(".tab").forEach((btn) => {
     btn.setAttribute("aria-selected", "true");
     $(`panel-${btn.dataset.tab}`)?.classList.add("active");
     if (btn.dataset.tab === "logs") loadLogs();
-    if (btn.dataset.tab === "mcp") loadMcp();
+    if (btn.dataset.tab === "mcp") {
+      renderMcp();
+      if (!state.mcp || Date.now() - state.loadedAt.mcp > 15_000) void loadMcp({ silent: true });
+    }
+    if (btn.dataset.tab === "overview" && state.status && Date.now() - state.loadedAt.status > 15_000) {
+      void loadStatus({ silent: true });
+    }
   });
 });
 
@@ -103,11 +134,13 @@ function renderStatus() {
   // IPv6
   const v6Badge = $("badge-ipv6");
   if (s.ipv6?.ipv6) {
+    $("val-ipv6").classList.remove("skeleton-text");
     v6Badge.textContent = "已获取";
     v6Badge.className = "badge ok";
     $("val-ipv6").textContent = s.ipv6.ipv6;
     $("val-ipv6-src").textContent = `来源: ${s.ipv6.source}`;
   } else {
+    $("val-ipv6").classList.remove("skeleton-text");
     v6Badge.textContent = "未检测到公网 IPv6";
     v6Badge.className = "badge warn";
     $("val-ipv6").textContent = "未检测到";
@@ -120,6 +153,7 @@ function renderStatus() {
   renderLegacyState(s.legacySummary);
   renderEndpoint();
   renderServiceActions(s);
+  renderSummary();
 }
 
 function renderServiceActions(s) {
@@ -173,6 +207,7 @@ function renderEngine(key, service, runtime) {
   if (externalCount) parts.push(`外部 PID ${service.externalPids.join(", ")}`);
   if (!parts.length && service.binaryFound) parts.push("就绪");
   info.textContent = service.binaryFound ? parts.join(" · ") : `未找到 ${isDdns ? "ddns-go" : "caddy"} 二进制文件`;
+  info.classList.remove("skeleton-text");
   engine.textContent = runtime ? `运行时: ${runtime}` : "";
   engine.classList.toggle("hidden", !runtime);
   downloadBtn.classList.toggle("hidden", Boolean(service.binaryFound));
@@ -393,8 +428,20 @@ function renderMcp() {
   });
 
   // Grid
-  const filtered = state.activeCat === "all" ? m.items : m.items.filter((i) => i.category === state.activeCat);
+  const query = state.mcpSearch.trim().toLowerCase();
+  const filtered = m.items.filter((item) => {
+    const categoryOk = state.activeCat === "all" || item.category === state.activeCat;
+    const statusOk = state.activeStatus === "all"
+      || (state.activeStatus === "mounted" && item.mounted)
+      || (state.activeStatus === "updates" && item.version?.status === "update-available");
+    const haystack = `${item.displayName || ""} ${item.name || ""} ${item.description || ""} ${item.updateSource?.package || ""} ${item.runtime || ""}`.toLowerCase();
+    return categoryOk && statusOk && (!query || haystack.includes(query));
+  });
   $("mcp-summary").textContent = `${filtered.length} 个服务 · ${filtered.filter((i) => i.mounted).length} 个已挂载`;
+  $("mcp-status-filters")?.querySelectorAll("[data-status]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.status === state.activeStatus);
+  });
+  renderSummary();
   $("mcp-grid").innerHTML = filtered
     .map((item) => {
       const srcBadge =
@@ -482,8 +529,8 @@ function renderMcp() {
           <div class="mcp-actions">
             <div class="mcp-id-row">
               <span class="mono small muted">${escapeHtml(item.name)}</span>
-              ${updateButton}
             </div>
+            ${updateButton ? `<div class="mcp-update-row">${updateButton}</div>` : ""}
             <div class="btn-row mcp-action-row">${actionButtons}</div>
           </div>
         </div>
@@ -674,16 +721,38 @@ async function submitMcpConfig(restart) {
   }
 }
 
-async function loadStatus() {
-  state.status = await api("/api/status");
-  renderStatus();
+async function loadStatus({ fresh = false, silent = false } = {}) {
+  if (state.loading.status && !fresh) return state.loading.status;
+  const pending = (async () => {
+    const data = await api(fresh ? "/api/status?fresh=1" : "/api/status");
+    state.status = data;
+    state.loadedAt.status = Date.now();
+    renderStatus();
+    if (data.refreshing && !fresh) {
+      state.loading.status = null;
+      setTimeout(() => {
+        void loadStatus({ silent: true }).catch(() => {});
+      }, 400);
+    }
+  })();
+  state.loading.status = pending;
+  try {
+    return await pending;
+  } finally {
+    if (state.loading.status === pending) state.loading.status = null;
+  }
 }
 
-async function loadConfig() {
-  const res = await api("/api/config");
-  state.config = res.config;
-  populateSettingsForm();
-  scheduleLegacyDetails(res.legacySummary);
+async function loadConfig({ silent = false } = {}) {
+  try {
+    const res = await api("/api/config");
+    state.config = res.config;
+    populateSettingsForm();
+    scheduleLegacyDetails(res.legacySummary);
+  } catch (err) {
+    if (!silent && state.config) toast(`读取配置失败: ${err.message}`);
+    throw err;
+  }
 }
 
 let legacyDetailsStarted = false;
@@ -715,16 +784,35 @@ function scheduleLegacyDetails(summary) {
   }, 2000);
 }
 
-async function loadMcp() {
-  state.mcp = await api("/api/mcp/overview");
-  renderMcp();
+async function loadMcp({ fresh = false, silent = false } = {}) {
+  if (state.loading.mcp && !fresh) return state.loading.mcp;
+  const pending = (async () => {
+    const data = await api(fresh ? "/api/mcp/overview?fresh=1" : "/api/mcp/overview");
+    state.mcp = data;
+    state.loadedAt.mcp = Date.now();
+    renderMcp();
+    if (data.refreshing && !fresh) {
+      state.loading.mcp = null;
+      setTimeout(() => {
+        void loadMcp({ silent: true }).catch(() => {});
+      }, 400);
+    }
+  })();
+  state.loading.mcp = pending;
+  try {
+    return await pending;
+  } finally {
+    if (state.loading.mcp === pending) state.loading.mcp = null;
+  }
 }
 
 async function loadLogs() {
   const res = await api("/api/logs");
   const filter = $("log-filter").value;
+  const keyword = ($("log-search")?.value || "").trim().toLowerCase();
   const lines = (res.logs || [])
     .filter((l) => filter === "all" || l.service === filter)
+    .filter((l) => !keyword || String(l.msg || "").toLowerCase().includes(keyword))
     .map((l) => `[${l.ts.slice(11, 19)}] [${l.service}] ${l.msg}`);
   $("log-box").textContent = lines.length ? lines.join("\n") : "暂无运行日志（若服务由系统外部启动，重启为插件托管后即可在此实时查看日志）";
 }
@@ -753,8 +841,12 @@ async function runServiceAction(url, label, body) {
 
 // Wire buttons
 $("btn-refresh").addEventListener("click", async () => {
-  await Promise.all([loadStatus(), loadMcp()]);
-  toast("状态已刷新");
+  try {
+    await Promise.all([loadStatus({ fresh: true, silent: true }), loadMcp({ fresh: true, silent: true })]);
+    toast("状态已刷新");
+  } catch (err) {
+    toast(`刷新失败: ${err.message}`, 5000);
+  }
 });
 
 $("openbox-autostart").addEventListener("change", (e) => {
@@ -1028,13 +1120,32 @@ $("btn-starter-pack").addEventListener("click", async () => {
 
 $("btn-refresh-logs").addEventListener("click", loadLogs);
 $("log-filter").addEventListener("change", loadLogs);
+$("log-search")?.addEventListener("input", () => {
+  clearTimeout(loadLogs._filterTimer);
+  loadLogs._filterTimer = setTimeout(() => void loadLogs(), 100);
+});
+$("btn-copy-logs")?.addEventListener("click", async () => {
+  await copyText($("log-box").textContent || "", "日志已复制");
+});
+
+$("mcp-search")?.addEventListener("input", (event) => {
+  state.mcpSearch = event.target.value || "";
+  if (state.mcp) renderMcp();
+});
+$("mcp-status-filters")?.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-status]");
+  if (!button) return;
+  state.activeStatus = button.dataset.status;
+  if (state.mcp) renderMcp();
+});
 
 // Initial load
 (async () => {
-  try {
-    await loadStatus();
-    await Promise.all([loadConfig(), loadMcp()]);
-  } catch (err) {
-    toast(`初始化失败: ${err.message}`, 6000);
-  }
+  const results = await Promise.allSettled([
+    loadStatus(),
+    loadConfig(),
+    loadMcp(),
+  ]);
+  const failed = results.find((result) => result.status === "rejected");
+  if (failed) toast(`初始化失败: ${failed.reason.message}`, 6000);
 })();

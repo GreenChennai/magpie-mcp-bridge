@@ -16,7 +16,7 @@ import {
 } from "../lib/config.mjs";
 import { generateDdnsGoYaml, DdnsManager } from "../lib/ddns.mjs";
 import { generateCaddyfile, CaddyManager } from "../lib/caddy.mjs";
-import { isPublicIpv6, buildWindowsIpv6Command } from "../lib/ipv6.mjs";
+import { isPublicIpv6, buildWindowsIpv6Command, probePublicIpv6, clearIpv6ProbeCache } from "../lib/ipv6.mjs";
 import {
   getMcpCatalog,
   MCP_CATEGORIES,
@@ -34,6 +34,8 @@ import {
   clearVersionCaches,
   detectLocalMcpVersions,
   getMcpVersionSummary,
+  npmGlobalRoots,
+  npmCacheBaseCandidates,
 } from "../lib/mcp-versions.mjs";
 import {
   getMcpConfig,
@@ -48,7 +50,7 @@ import {
 import { updateMcpPackage } from "../lib/mcp-versions.mjs";
 import { execCommand, execCommandSync, resolveCommand } from "../lib/cmd-exec.mjs";
 import { runPreInstall, installAndMountMcp, getMcpCatalogWithMountState, getMcpOverviewWithVersions } from "../lib/magpie-mcp.mjs";
-import { IS_WIN } from "../lib/paths.mjs";
+import { IS_WIN, findInPath, clearPathCache } from "../lib/paths.mjs";
 
 const ORIGINAL_ENV = {
   MCP_BRIDGE_DATA_DIR: process.env.MCP_BRIDGE_DATA_DIR,
@@ -174,6 +176,76 @@ test("isPublicIpv6 distinguishes global unicast from link-local/ULA/loopback", (
   assert.equal(isPublicIpv6("fd00::1"), false);
   assert.equal(isPublicIpv6("::1"), false);
   assert.equal(isPublicIpv6("192.168.1.1"), false);
+});
+
+test("findInPath scans PATH and PATHEXT in process, with immediate env invalidation", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-path-"));
+  try {
+    const first = path.join(root, "first");
+    const second = path.join(root, "second");
+    fs.mkdirSync(first, { recursive: true });
+    fs.mkdirSync(second, { recursive: true });
+    const executableName = IS_WIN ? "cache-test.cmd" : "cache-test";
+    const firstExe = path.join(first, executableName);
+    const secondExe = path.join(second, executableName);
+    fs.writeFileSync(firstExe, "", "utf8");
+    fs.writeFileSync(secondExe, "", "utf8");
+    await withEnv({ PATH: first, PATHEXT: ".CMD" }, async () => {
+      clearPathCache();
+      assert.equal(findInPath("cache-test"), firstExe);
+      process.env.PATH = second;
+      assert.equal(findInPath("cache-test"), secondExe);
+      fs.rmSync(secondExe);
+      clearPathCache();
+      assert.equal(findInPath("cache-test"), "");
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("probePublicIpv6 returns cached results and fast fallback refreshes in background", async () => {
+  const cfg = defaultConfig();
+  cfg.ddns.ipv6Mode = "netInterface";
+  cfg.ddns.netInterface = "Ethernet";
+  cfg.ddns.cmd = "";
+  cfg.ddns.probeUrls = "";
+  clearIpv6ProbeCache();
+  const started = Date.now();
+  const fast = await probePublicIpv6(cfg, { fast: true });
+  assert.ok(Date.now() - started < 100);
+  assert.ok(Array.isArray(fast.interfaces));
+  const first = await probePublicIpv6(cfg);
+  assert.equal(first.source.startsWith("interface:") || first.source === "none", true);
+  assert.equal(await probePublicIpv6(cfg), first);
+  assert.equal(await probePublicIpv6(cfg, { fast: true }), first);
+});
+
+test("npm root/cache discovery skips CLI spawns when explicit directories exist", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-npm-fast-"));
+  try {
+    const prefix = path.join(root, "prefix");
+    const cache = path.join(root, "cache");
+    fs.mkdirSync(prefix, { recursive: true });
+    fs.mkdirSync(cache, { recursive: true });
+    let calls = 0;
+    const cliProbe = () => {
+      calls += 1;
+      return "";
+    };
+    const env = { NPM_CONFIG_PREFIX: prefix, NPM_CONFIG_CACHE: cache };
+    await withEnv(env, async () => {
+      const home = path.join(root, "home");
+      fs.mkdirSync(home, { recursive: true });
+      const roots = npmGlobalRoots({ home, cliProbe });
+      const bases = npmCacheBaseCandidates({ home, cliProbe });
+      assert.equal(calls, 0);
+      assert.ok(roots.includes(IS_WIN ? path.join(prefix, "node_modules") : path.join(prefix, "lib", "node_modules")));
+      assert.ok(bases.includes(cache));
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("generateDdnsGoYaml and parseDdnsGoYaml round-trip cleanly", () => {
@@ -457,6 +529,52 @@ test("GET /api/config does not expose secrets, and /api/system/legacy is read-on
     assert.ok(Array.isArray(legacy.scheduledTasks));
     assert.equal(typeof legacy.legacyDetected, "boolean");
   });
+});
+
+test("/api/status and /api/mcp/overview use SWR snapshots and bypass them with fresh=1", async () => {
+  const server = await startServer({
+    port: 39000 + Math.floor(Math.random() * 3000),
+    autoHost: false,
+    warmLegacy: false,
+    bootstrapMcp: false,
+    skipWarmup: true,
+  });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const headers = { "x-mcp-bridge-token": server.token };
+    const get = async (route) => {
+      const response = await fetch(base + route, { headers });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const warmup = await fetch(base + "/api/ping");
+    assert.equal(warmup.status, 200);
+    const status = await get("/api/status");
+    assert.equal(typeof status.ddns.running, "boolean");
+    assert.equal(typeof status.caddy.running, "boolean");
+    const started = performance.now();
+    let cached = await get("/api/status");
+    if (cached.refreshing) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      cached = await get("/api/status");
+    }
+    assert.equal(cached.refreshing, undefined);
+    assert.ok(performance.now() - started < 100);
+    const fresh = await get("/api/status?fresh=1");
+    assert.equal(typeof fresh.ddns.running, "boolean");
+    const overview = await get("/api/mcp/overview");
+    assert.ok(Array.isArray(overview.items));
+    const overviewStart = performance.now();
+    let overviewCached = await get("/api/mcp/overview");
+    if (overviewCached.refreshing) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      overviewCached = await get("/api/mcp/overview");
+    }
+    assert.equal(overviewCached.refreshing, undefined);
+    assert.ok(performance.now() - overviewStart < 100);
+  } finally {
+    await server.close();
+  }
 });
 
 test("runtime paths are isolated and legacy import copies rather than writes D:\\Tools", async () => {
