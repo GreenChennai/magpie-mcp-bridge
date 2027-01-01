@@ -26,7 +26,15 @@ import {
 import { startServer } from "../lib/server.mjs";
 import { ManagedProcess, processAlive } from "../lib/managed-process.mjs";
 import { detectLegacySystem, invalidateLegacyCache } from "../lib/system-legacy.mjs";
-import { compareSemver, classifyVersion, checkMcpUpdates, buildUpdateCommand } from "../lib/mcp-versions.mjs";
+import {
+  compareSemver,
+  classifyVersion,
+  checkMcpUpdates,
+  buildUpdateCommand,
+  clearVersionCaches,
+  detectLocalMcpVersions,
+  getMcpVersionSummary,
+} from "../lib/mcp-versions.mjs";
 import {
   getMcpConfig,
   saveMcpConfig,
@@ -39,7 +47,8 @@ import {
 } from "../lib/mcp-manage.mjs";
 import { updateMcpPackage } from "../lib/mcp-versions.mjs";
 import { execCommand, execCommandSync, resolveCommand } from "../lib/cmd-exec.mjs";
-import { runPreInstall, installAndMountMcp } from "../lib/magpie-mcp.mjs";
+import { runPreInstall, installAndMountMcp, getMcpCatalogWithMountState, getMcpOverviewWithVersions } from "../lib/magpie-mcp.mjs";
+import { IS_WIN } from "../lib/paths.mjs";
 
 const ORIGINAL_ENV = {
   MCP_BRIDGE_DATA_DIR: process.env.MCP_BRIDGE_DATA_DIR,
@@ -705,8 +714,19 @@ test("MCP catalog provides update sources and semver classification is correct",
   assert.equal(classifyVersion({ local: "", remote: "1.0.0" }), "not-installed");
   assert.equal(classifyVersion({ local: "1.0.0", remote: "1.1.0" }), "update-available");
   assert.equal(classifyVersion({ local: "1.1.0", remote: "1.1.0" }), "up-to-date");
-  assert.equal(classifyVersion({ local: "1.0.0", remote: "" }), "unknown");
+  assert.equal(classifyVersion({ local: "1.0.0", remote: "" }), "installed");
+  assert.equal(classifyVersion({ local: "1.0.0", remote: "", error: "HTTP 503" }), "installed");
   assert.equal(classifyVersion({ local: "", remote: "", remoteManaged: true }), "remote-managed");
+  // Mounted/installed servers without a detectable version are never "not-installed".
+  assert.equal(classifyVersion({ local: "", remote: "1.0.0", mounted: true, runtime: "npm" }), "unknown");
+  assert.equal(classifyVersion({ local: "", remote: "1.0.0", mounted: true, runtime: "npx" }), "on-demand");
+  assert.equal(classifyVersion({ local: "", remote: "1.0.0", mounted: true, runtime: "uvx" }), "on-demand");
+  assert.equal(classifyVersion({ local: "", remote: "1.0.0", mounted: true, runtime: "npm", mountedConfig: { command: "npx", args: [] } }), "on-demand");
+  assert.equal(classifyVersion({ local: "", remote: "1.0.0", mounted: true, runtime: "npm", mountedConfig: { command: "uvx", args: [] } }), "on-demand");
+  assert.equal(classifyVersion({ local: "", remote: "1.0.0", installed: true, runtime: "npm" }), "unknown");
+  assert.equal(classifyVersion({ local: "", remote: "1.0.0", installed: true, runtime: "cua-driver" }), "unknown");
+  assert.equal(classifyVersion({ local: "", remote: "1.0.0" }), "not-installed");
+  assert.equal(classifyVersion({ local: "", remote: "", mounted: true, runtime: "npx" }), "on-demand");
 
   const updates = await checkMcpUpdates({
     useCache: false,
@@ -720,6 +740,27 @@ test("MCP catalog provides update sources and semver classification is correct",
   assert.equal(updates.byName.fake.status, "update-available");
   assert.equal(updates.byName.fake.remoteVersion, "1.2.0");
   assert.equal(updates.byName.remote.status, "remote-managed");
+
+  // Remote version and repoUrl must be preserved even when no local version was detected.
+  clearVersionCaches();
+  const missingLocal = await checkMcpUpdates({
+    useCache: false,
+    catalog: [
+      { name: "filesystem", runtime: "npx", mounted: true, mountedConfig: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem@latest"] }, updateSource: { type: "npm", package: "@modelcontextprotocol/server-filesystem", label: "npm fs" } },
+      { name: "unmounted", runtime: "npm", updateSource: { type: "npm", package: "unmounted-pkg", label: "npm unmounted" } },
+      { name: "cua", runtime: "cua-driver", mounted: true, updateSource: { type: "github", repo: "trycua/cua", package: "cua-driver", label: "GitHub" } },
+    ],
+    localDetector: async () => ({ filesystem: { version: "", source: "npm" }, unmounted: { version: "", source: "npm" }, cua: { version: "", source: "cua-driver" } }),
+    fetcher: async (src) => ({ remote: src.type === "github" ? "0.90.0" : "2.0.0", repoUrl: "https://example.invalid/repo", error: "" }),
+  });
+  assert.equal(missingLocal.byName.filesystem.localVersion, "");
+  assert.equal(missingLocal.byName.filesystem.remoteVersion, "2.0.0");
+  assert.equal(missingLocal.byName.filesystem.repoUrl, "https://example.invalid/repo");
+  assert.equal(missingLocal.byName.filesystem.status, "on-demand");
+  assert.equal(missingLocal.byName.unmounted.remoteVersion, "2.0.0");
+  assert.equal(missingLocal.byName.unmounted.status, "not-installed");
+  assert.equal(missingLocal.byName.cua.remoteVersion, "0.90.0");
+  assert.equal(missingLocal.byName.cua.status, "unknown");
 });
 
 test("MCP update command is derived only from the catalog whitelist", () => {
@@ -1024,7 +1065,11 @@ test("ssh-mcp is a first-class catalog entry with resolved config-file mount and
     const configIndex = ssh.mount.args.indexOf("--config-file");
     assert.ok(configIndex >= 0, "mount must pass --config-file");
     assert.equal(ssh.mount.args[configIndex + 1], expectedConfig);
-    assert.ok(ssh.mount.args.some((arg) => arg.includes("@fangjunjie/ssh-mcp-server")));
+    if (ssh.preInstall.alreadyInstalled) {
+      assert.ok(ssh.mount.args.includes("ssh-mcp-server"), "global ssh-mcp-server install should be mounted directly");
+    } else {
+      assert.ok(ssh.mount.args.some((arg) => arg.includes("@fangjunjie/ssh-mcp-server")));
+    }
     const update = buildUpdateCommand("ssh-mcp", catalog);
     assert.match(update.args.join(" "), /@fangjunjie\/ssh-mcp-server@latest/);
   } finally {
@@ -1111,6 +1156,318 @@ test("ssh-mcp uses the npx cache version and global npm update command", async (
   } finally {
     if (oldCache === undefined) delete process.env.MCP_BRIDGE_NPX_CACHE;
     else process.env.MCP_BRIDGE_NPX_CACHE = oldCache;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function writeJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value, null, 2), "utf8");
+}
+
+function withEnv(overrides, fn) {
+  const isWin = process.platform === "win32";
+  const snapshot = { ...process.env };
+  const unset = (key) => {
+    if (isWin) {
+      for (const existing of Object.keys(process.env)) {
+        if (existing.toLowerCase() === key.toLowerCase()) delete process.env[existing];
+      }
+    } else {
+      delete process.env[key];
+    }
+  };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) unset(key);
+    else process.env[key] = value;
+  }
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      for (const key of Object.keys(process.env)) {
+        if (!(key in snapshot) || (isWin && !Object.keys(snapshot).some((name) => name.toLowerCase() === key.toLowerCase()))) {
+          delete process.env[key];
+        }
+      }
+      for (const [key, value] of Object.entries(snapshot)) process.env[key] = value;
+      clearVersionCaches();
+    });
+}
+
+test("npm global roots honor NPM_CONFIG_PREFIX/npm_config_prefix without doubling node_modules", { skip: process.platform !== "win32" }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-npm-prefix-"));
+  try {
+    const pkg = "@scope/prefix-pkg";
+    const prefix = path.join(root, "custom-prefix");
+    writeJson(path.join(prefix, "node_modules", "@scope", "prefix-pkg", "package.json"), { name: pkg, version: "3.2.1" });
+    // A double node_modules directory must not be what makes the lookup succeed.
+    writeJson(path.join(prefix, "node_modules", "node_modules", "@scope", "prefix-pkg", "package.json"), { name: pkg, version: "9.9.9" });
+    const item = { id: "prefix-pkg", name: "prefix-pkg", runtime: "npm", updateSource: { type: "npm", package: pkg } };
+    for (const key of ["NPM_CONFIG_PREFIX", "npm_config_prefix"]) {
+      await withEnv({
+        MCP_BRIDGE_NPM_GLOBAL_DIR: undefined,
+        NPM_CONFIG_PREFIX: undefined,
+        npm_config_prefix: undefined,
+        NPM_CONFIG_CACHE: path.join(root, "empty-cache"),
+        npm_config_cache: path.join(root, "empty-cache"),
+        MCP_BRIDGE_NPX_CACHE: path.join(root, "empty-npx"),
+      }, async () => {
+        process.env[key] = prefix;
+        clearVersionCaches();
+        const result = await detectLocalMcpVersions([item], { homeDir: path.join(root, "home") });
+        assert.equal(result["prefix-pkg"].version, "3.2.1", `${key} prefix should resolve to <prefix>/node_modules`);
+        assert.equal(result["prefix-pkg"].status, "installed");
+      });
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test(".npmrc prefix=/cache= are read from home and MCP_BRIDGE_HOME", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-npmrc-"));
+  try {
+    const home = path.join(root, "home");
+    const bridgeHome = path.join(root, "bridge-home");
+    const homePrefix = path.join(root, "home-prefix");
+    const bridgePrefix = path.join(root, "bridge-prefix");
+    const homeCache = path.join(root, "home-cache");
+    const bridgeCache = path.join(root, "bridge-cache");
+    const prefixDir = IS_WIN ? path.join(homePrefix, "node_modules") : path.join(homePrefix, "lib", "node_modules");
+    const bridgePrefixDir = IS_WIN ? path.join(bridgePrefix, "node_modules") : path.join(bridgePrefix, "lib", "node_modules");
+    writeJson(path.join(prefixDir, "npmrc-home-pkg", "package.json"), { name: "npmrc-home-pkg", version: "1.0.0" });
+    writeJson(path.join(bridgePrefixDir, "npmrc-bridge-pkg", "package.json"), { name: "npmrc-bridge-pkg", version: "2.0.0" });
+    fs.mkdirSync(prefixDir, { recursive: true });
+    fs.mkdirSync(bridgePrefixDir, { recursive: true });
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(bridgeHome, { recursive: true });
+    fs.writeFileSync(path.join(home, ".npmrc"), `prefix=${homePrefix}\ncache=${homeCache}\n`, "utf8");
+    fs.writeFileSync(path.join(bridgeHome, ".npmrc"), `prefix=${bridgePrefix}\ncache=${bridgeCache}\n`, "utf8");
+
+    const cachedPkg = "@scope/npmrc-cached";
+    const cachePkgDir = (base) => path.join(base, "_npx", "abc123", "node_modules", "@scope", "npmrc-cached");
+    writeJson(path.join(cachePkgDir(homeCache), "package.json"), { name: cachedPkg, version: "1.5.0" });
+    writeJson(path.join(cachePkgDir(bridgeCache), "package.json"), { name: cachedPkg, version: "1.6.0" });
+    writeJson(path.join(homeCache, "_npx", "abc456", "node_modules", "@scope", "npmrc-cached", "package.json"), { name: cachedPkg, version: "1.4.0" });
+
+    const items = [
+      { id: "home-pkg", name: "home-pkg", runtime: "npm", updateSource: { type: "npm", package: "npmrc-home-pkg" } },
+      { id: "bridge-pkg", name: "bridge-pkg", runtime: "npm", updateSource: { type: "npm", package: "npmrc-bridge-pkg" } },
+      { id: "cached", name: "cached", runtime: "npx", mountedConfig: { command: "npx", args: ["-y", cachedPkg] }, updateSource: { type: "npm", package: cachedPkg } },
+    ];
+    await withEnv({
+      MCP_BRIDGE_NPM_GLOBAL_DIR: undefined,
+      MCP_BRIDGE_NPX_CACHE: undefined,
+      MCP_BRIDGE_HOME: bridgeHome,
+      HOME: home,
+      USERPROFILE: home,
+      NPM_CONFIG_PREFIX: undefined,
+      npm_config_prefix: undefined,
+      NPM_CONFIG_CACHE: path.join(root, "no-env-cache"),
+      npm_config_cache: path.join(root, "no-env-cache"),
+    }, async () => {
+      clearVersionCaches();
+      const result = await detectLocalMcpVersions(items, { homeDir: home });
+      assert.equal(result["home-pkg"].version, "1.0.0");
+      assert.equal(result["bridge-pkg"].version, "2.0.0");
+      // Both the home .npmrc and the MCP_BRIDGE_HOME .npmrc caches contribute; highest semver wins.
+      assert.equal(result.cached.version, "1.6.0");
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("npx cache lookup prefers the highest semver when _npx has multiple copies", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-npx-highest-"));
+  try {
+    const pkg = "@scope/multi";
+    const cache = path.join(root, "_npx");
+    writeJson(path.join(cache, "aaa", "node_modules", "@scope", "multi", "package.json"), { name: pkg, version: "1.9.0" });
+    writeJson(path.join(cache, "bbb", "node_modules", "@scope", "multi", "package.json"), { name: pkg, version: "1.10.0" });
+    writeJson(path.join(cache, "ccc", "node_modules", "@scope", "multi", "package.json"), { name: pkg, version: "1.2.0" });
+    const emptyHome = path.join(root, "home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    await withEnv({
+      MCP_BRIDGE_NPX_CACHE: cache,
+      MCP_BRIDGE_NPM_GLOBAL_DIR: path.join(root, "no-global"),
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      MCP_BRIDGE_HOME: path.join(root, "no-bridge-home"),
+      NPM_CONFIG_PREFIX: undefined,
+      npm_config_prefix: undefined,
+      NPM_CONFIG_CACHE: path.join(root, "no-cache"),
+      npm_config_cache: path.join(root, "no-cache"),
+    }, async () => {
+      clearVersionCaches();
+      const result = await detectLocalMcpVersions([
+        { id: "multi", name: "multi", runtime: "npx", mountedConfig: { command: "npx", args: ["-y", pkg] }, updateSource: { type: "npm", package: pkg } },
+      ], { homeDir: emptyHome });
+      assert.equal(result.multi.version, "1.10.0");
+      assert.equal(result.multi.source, "npx-cache");
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("uv tool and cache detection understand <name>-<version>.dist-info and custom UV dirs", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-uv-detect-"));
+  try {
+    const archiveRoot = path.join(root, "custom-cache", "archive-v0");
+    const hashDir = path.join(archiveRoot, "HASH_one");
+    fs.mkdirSync(path.join(hashDir, "my_tool-2.3.4.dist-info"), { recursive: true });
+    fs.writeFileSync(path.join(hashDir, "my_tool-2.3.4.dist-info", "METADATA"), "Metadata-Version: 2.1\nName: my-tool\nVersion: 2.3.4\n", "utf8");
+
+    const toolRoot = path.join(root, "custom-tools");
+    // Windows venv layout: <tool>/Lib/site-packages/<name>-<version>.dist-info
+    const winSite = path.join(toolRoot, "win-tool", "Lib", "site-packages");
+    fs.mkdirSync(path.join(winSite, "win_tool-0.7.0.dist-info"), { recursive: true });
+    fs.writeFileSync(path.join(winSite, "win_tool-0.7.0.dist-info", "METADATA"), "Metadata-Version: 2.1\nName: win-tool\nVersion: 0.7.0\n", "utf8");
+    // POSIX venv layout: <tool>/lib/python3.13/site-packages/<name>-<version>.dist-info
+    const posixSite = path.join(toolRoot, "posix-tool", "lib", "python3.13", "site-packages");
+    fs.mkdirSync(path.join(posixSite, "posix_tool-1.2.3.dist-info"), { recursive: true });
+    fs.writeFileSync(path.join(posixSite, "posix_tool-1.2.3.dist-info", "METADATA"), "Metadata-Version: 2.1\nName: posix-tool\nVersion: 1.2.3\n", "utf8");
+
+    await withEnv({
+      MCP_BRIDGE_UV_CACHE: undefined,
+      UV_CACHE_DIR: path.join(root, "custom-cache"),
+      UV_TOOL_DIR: toolRoot,
+    }, async () => {
+      clearVersionCaches();
+      const result = await detectLocalMcpVersions([
+        { id: "my-tool", name: "my-tool", runtime: "uvx", updateSource: { type: "pypi", package: "my-tool" } },
+        { id: "win-tool", name: "win-tool", runtime: "uvx", updateSource: { type: "pypi", package: "win-tool" } },
+        { id: "posix-tool", name: "posix-tool", runtime: "uvx", updateSource: { type: "pypi", package: "posix-tool" } },
+      ], { homeDir: root });
+      assert.equal(result["my-tool"].version, "2.3.4");
+      assert.equal(result["my-tool"].status, "installed");
+      assert.equal(result["win-tool"].version, "0.7.0");
+      assert.equal(result["posix-tool"].version, "1.2.3");
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mounted and installed MCPs without a detectable version are never reported as not-installed", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-mounted-"));
+  try {
+    const items = [
+      {
+        id: "filesystem", name: "filesystem", runtime: "npx", mounted: true,
+        mountedConfig: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem@latest", root] },
+        updateSource: { type: "npm", package: "@modelcontextprotocol/server-filesystem" },
+      },
+      {
+        id: "unknown-mcp", name: "unknown-mcp", runtime: "github", mounted: true,
+        mountedConfig: { command: "cua-driver", args: ["mcp"] },
+        updateSource: { type: "custom", package: "ghost-unknown" },
+      },
+      {
+        id: "installed-only", name: "installed-only", runtime: "npm",
+        preInstall: { type: "npm-global", package: "ghost-pkg", alreadyInstalled: true },
+        updateSource: { type: "npm", package: "ghost-pkg" },
+      },
+      {
+        id: "unmounted", name: "unmounted", runtime: "npm", mounted: false,
+        updateSource: { type: "npm", package: "ghost-unmounted" },
+      },
+    ];
+    await withEnv({
+      MCP_BRIDGE_NPM_GLOBAL_DIR: path.join(root, "global"),
+      MCP_BRIDGE_NPX_CACHE: path.join(root, "npx"),
+      MCP_BRIDGE_UV_CACHE: path.join(root, "uv"),
+      UV_CACHE_DIR: path.join(root, "uv-env"),
+      UV_TOOL_DIR: path.join(root, "uv-tools"),
+      HOME: root,
+      USERPROFILE: root,
+      MCP_BRIDGE_HOME: path.join(root, "bridge-home"),
+      LOCALAPPDATA: root,
+      NPM_CONFIG_PREFIX: undefined,
+      npm_config_prefix: undefined,
+      NPM_CONFIG_CACHE: path.join(root, "npm-cache"),
+      npm_config_cache: path.join(root, "npm-cache"),
+    }, async () => {
+      clearVersionCaches();
+      const result = await detectLocalMcpVersions(items, { homeDir: root });
+      assert.equal(result.filesystem.version, "");
+      assert.equal(result.filesystem.status, "on-demand");
+      assert.notEqual(result.filesystem.status, "not-installed");
+      assert.equal(result["unknown-mcp"].version, "");
+      assert.equal(result["unknown-mcp"].status, "unknown");
+      assert.equal(result["installed-only"].status, "unknown");
+      assert.notEqual(result["installed-only"].status, "not-installed");
+      assert.equal(result.unmounted.status, "not-installed");
+
+      clearVersionCaches();
+      const summary = await getMcpVersionSummary(items, { homeDir: root });
+      assert.equal(summary.byName.filesystem.status, "on-demand");
+      assert.equal(summary.byName["unknown-mcp"].status, "unknown");
+      assert.equal(summary.byName["installed-only"].status, "unknown");
+      assert.equal(summary.byName.unmounted.status, "not-installed");
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("overview and check-updates receive mounted/mountedConfig from Magpie library", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-overview-state-"));
+  try {
+    const magpieDir = path.join(root, "magpie");
+    const emptyHome = path.join(root, "home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    writeJson(path.join(magpieDir, "library.json"), {
+      mcpHub: true,
+      mcp: [
+        { name: "filesystem", transport: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem@latest", root] },
+        { name: "cua", transport: "stdio", command: "cua-driver", args: ["mcp"] },
+      ],
+    });
+    await withEnv({
+      MAGPIE_CONFIG_DIR: magpieDir,
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      MCP_BRIDGE_HOME: path.join(root, "no-bridge-home"),
+      LOCALAPPDATA: root,
+      APPDATA: root,
+      NPM_CONFIG_PREFIX: undefined,
+      npm_config_prefix: undefined,
+      NPM_CONFIG_CACHE: path.join(root, "empty-cache"),
+      npm_config_cache: path.join(root, "empty-cache"),
+      MCP_BRIDGE_NPX_CACHE: path.join(root, "empty-npx"),
+      MCP_BRIDGE_NPM_GLOBAL_DIR: path.join(root, "empty-global"),
+      MCP_BRIDGE_UV_CACHE: path.join(root, "empty-uv"),
+      UV_CACHE_DIR: path.join(root, "empty-uv-env"),
+      UV_TOOL_DIR: path.join(root, "empty-uv-tools"),
+      MAGPIE_BIN: "",
+    }, async () => {
+      clearVersionCaches();
+      const catalog = getMcpCatalogWithMountState();
+      assert.equal(catalog.find((item) => item.name === "filesystem").mounted, true);
+      assert.equal(catalog.find((item) => item.name === "filesystem").mountedConfig.command, "npx");
+      assert.equal(catalog.find((item) => item.name === "ssh-mcp").mounted, false);
+
+      // Unknown local versions for the mounted cards; the overview must still mark them mounted and not "not-installed".
+      const summary = await getMcpVersionSummary(catalog.map((item) => ({
+        ...item,
+        updateSource: item.name === "filesystem"
+          ? { type: "npm", package: "@modelcontextprotocol/server-filesystem" }
+          : item.updateSource,
+      })));
+      assert.equal(summary.byName.filesystem.status, "on-demand");
+      assert.notEqual(summary.byName.filesystem.status, "not-installed");
+
+      clearVersionCaches();
+      const overview = await getMcpOverviewWithVersions();
+      const fsItem = overview.items.find((item) => item.name === "filesystem");
+      assert.equal(fsItem.mounted, true);
+      assert.ok(fsItem.mountedConfig, "mountedConfig must be attached to overview items");
+      assert.equal(fsItem.version.status, "on-demand");
+      assert.notEqual(fsItem.version.status, "not-installed");
+    });
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

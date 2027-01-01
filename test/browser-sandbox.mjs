@@ -382,6 +382,55 @@ async function main() {
       throw new Error(`MCP page did not render versions/cards: ${JSON.stringify(mcpState)}`);
     }
 
+    // Deterministic rendering checks for the version line and update button rules.
+    const versionDisplay = await evaluate(`(() => {
+      const original = state.mcp;
+      const fixture = structuredClone(original);
+      const byName = Object.fromEntries(fixture.items.map((item) => [item.name, item]));
+      const cases = [
+        { name: "desktop-commander", mounted: true, version: { status: "update-available", localVersion: "0.3.0", remoteVersion: "0.4.0" } },
+        { name: "ssh-mcp", mounted: true, version: { status: "installed", localVersion: "2.0.3", remoteVersion: "" } },
+        { name: "filesystem", mounted: true, version: { status: "on-demand", localVersion: "", remoteVersion: "2.0.0" } },
+        { name: "cua", mounted: true, version: { status: "unknown", localVersion: "", remoteVersion: "0.90.0" } },
+        { name: "memory", mounted: true, version: { status: "on-demand", localVersion: "", remoteVersion: "" } },
+        { name: "serena", mounted: false, version: { status: "not-installed", localVersion: "", remoteVersion: "2.2.0" } },
+      ];
+      for (const entry of cases) {
+        const item = byName[entry.name];
+        item.mounted = entry.mounted;
+        item.version = entry.version;
+      }
+      state.mcp = fixture;
+      renderMcp();
+      const read = (name) => {
+        const line = document.querySelector('[data-version-name="' + name + '"]');
+        const card = line?.closest(".mcp-card");
+        return {
+          text: (line?.textContent || "").replace(/\\s+/g, " ").trim(),
+          status: line?.querySelector("[data-version-status]")?.dataset.versionStatus || "",
+          label: line?.querySelector("[data-version-status]")?.textContent || "",
+          update: [...(card?.querySelectorAll('button[data-act="update"]') || [])].map((button) => button.textContent.trim()),
+        };
+      };
+      const out = Object.fromEntries(cases.map((entry) => [entry.name, read(entry.name)]));
+      state.mcp = original;
+      renderMcp();
+      return out;
+    })()`);
+    const sameUpdateButton = versionDisplay.filesystem.update.length === 1 && versionDisplay.filesystem.update[0] === "拉取最新"
+      && versionDisplay.cua.update.length === 1 && versionDisplay.cua.update[0] === "拉取最新"
+      && versionDisplay["desktop-commander"].update.length === 1 && versionDisplay["desktop-commander"].update[0] === "一键更新";
+    if (!versionDisplay["desktop-commander"].text.includes("当前 0.3.0 → 远端 0.4.0")
+      || !versionDisplay["ssh-mcp"].text.includes("当前 2.0.3") || versionDisplay["ssh-mcp"].text.includes("→")
+      || versionDisplay["ssh-mcp"].update.length !== 0
+      || !versionDisplay.filesystem.text.includes("按需运行 → 远端 2.0.0") || versionDisplay.filesystem.label !== "按需运行"
+      || !versionDisplay.cua.text.includes("当前版本未检测到 → 远端 0.90.0") || versionDisplay.cua.label !== "版本未知"
+      || !versionDisplay.memory.text.includes("按需运行（首次调用自动拉取）") || versionDisplay.memory.update.length !== 0
+      || !versionDisplay.serena.text.includes("当前版本未检测到 → 远端 2.2.0") || versionDisplay.serena.update.length !== 0
+      || !sameUpdateButton) {
+      throw new Error(`MCP version line/update button rendering is wrong: ${JSON.stringify(versionDisplay)}`);
+    }
+
     await evaluate(`!document.querySelector('#mcp-grid button[data-act="config"]').click()`);
     let modalReady = null;
     for (let attempt = 0; attempt < 80; attempt += 1) {
@@ -568,6 +617,17 @@ async function main() {
     if (typeof status.data.ddns?.running !== "boolean" || typeof status.data.caddy?.running !== "boolean") {
       throw new Error("/api/status did not include lifecycle state");
     }
+    const overviewRes = await readJson(`${appUrl}api/mcp/overview`, { "x-mcp-bridge-token": token, Origin: "null" });
+    if (overviewRes.response.status !== 200) throw new Error(`/api/mcp/overview returned ${overviewRes.response.status}`);
+    const mountedVersions = Object.fromEntries(
+      (overviewRes.data.items || [])
+        .filter((item) => ["desktop-commander", "serena", "ssh-mcp"].includes(item.name))
+        .map((item) => [item.name, { mounted: item.mounted, status: item.version?.status || "", localVersion: item.version?.localVersion || "" }]),
+    );
+    if (Object.keys(mountedVersions).length !== 3
+      || Object.values(mountedVersions).some((entry) => !entry.mounted || !entry.status || entry.status === "not-installed")) {
+      throw new Error(`Mounted MCP overview is wrong: ${JSON.stringify(mountedVersions)}`);
+    }
 
     console.log(
       JSON.stringify(
@@ -591,6 +651,8 @@ async function main() {
           advancedDetails: detailsDefault,
           switches,
           mcp: { ...mcpState, modal: modalReady, modalReopen: modalReady2 },
+          versionDisplay,
+          mountedVersions,
           modalTrap,
           responsive: true,
         },

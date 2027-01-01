@@ -421,13 +421,18 @@ function renderMcp() {
         "update-available": ["有更新", "warn"],
         "not-installed": ["未安装", "warn"],
         "remote-managed": ["云端托管", "accent"],
-        "unknown": ["未知", ""],
+        "unknown": ["版本未知", ""],
+        "on-demand": ["按需运行", "accent"],
         installed: ["已安装", "ok"],
       };
       const [vLabel, vCls] = statusLabels[ver.status] || ["未检查", ""];
       const versionLine = ver.localVersion
         ? `当前 ${escapeHtml(ver.localVersion)}${ver.remoteVersion ? ` → 远端 ${escapeHtml(ver.remoteVersion)}` : ""}`
-        : "当前版本未检测到";
+        : ver.remoteVersion
+          ? `${ver.status === "on-demand" ? "按需运行" : "当前版本未检测到"} → 远端 ${escapeHtml(ver.remoteVersion)}`
+          : ver.status === "on-demand"
+            ? "按需运行（首次调用自动拉取）"
+            : "当前版本未检测到";
       const versionBadge = `<span class="badge ${vCls}" data-version-status="${escapeHtml(ver.status || "")}">${vLabel}</span>`;
       const versionMeta = `<div class="mcp-version-line small muted" data-version-name="${escapeHtml(item.name)}">${versionLine} ${versionBadge}</div>`;
 
@@ -440,6 +445,8 @@ function renderMcp() {
         : "";
       const updateButton = ver.status === "update-available"
         ? `<button class="btn btn-primary btn-sm" data-act="update" data-name="${escapeHtml(item.name)}">一键更新</button>`
+        : item.mounted && !ver.localVersion && ver.remoteVersion && (ver.status === "on-demand" || ver.status === "unknown")
+          ? `<button class="btn btn-primary btn-sm" data-act="update" data-name="${escapeHtml(item.name)}">拉取最新</button>`
         : "";
 
       const actionButtons = item.mounted
