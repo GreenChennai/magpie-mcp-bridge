@@ -371,6 +371,7 @@ function renderMcp() {
     ["uvx (Python)", Boolean(rt.uvx)],
     ["Desktop Commander", Boolean(rt.desktopCommander)],
     ["Cua Driver", Boolean(rt.cuaDriver)],
+    ["SSH MCP", Boolean(rt.sshMcpServer)],
   ];
   $("runtime-bar").innerHTML = rtItems
     .map(([name, ok]) => `<span class="badge ${ok ? "ok" : "warn"}">${name}: ${ok ? "就绪" : "未安装"}</span>`)
@@ -592,7 +593,8 @@ async function openMcpConfig(name) {
   const nativeWrap = $("mcp-cfg-native-wrap");
   if (data.native?.supported) {
     nativeWrap.classList.remove("hidden");
-    $("mcp-cfg-native-label").textContent = `本地原生配置 · ${data.native.path}${data.native.exists ? "" : "（尚不存在，保存时创建）"}`;
+    const note = data.native.notes ? ` — ${data.native.notes}` : "";
+    $("mcp-cfg-native-label").textContent = `本地原生配置 · ${data.native.path}${data.native.exists ? "" : "（尚不存在，保存时创建）"}${note}`;
     $("mcp-cfg-native").value = data.native.content || "";
   } else {
     nativeWrap.classList.add("hidden");

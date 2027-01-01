@@ -16,7 +16,12 @@ import {
 import { generateDdnsGoYaml, DdnsManager } from "../lib/ddns.mjs";
 import { generateCaddyfile, CaddyManager } from "../lib/caddy.mjs";
 import { isPublicIpv6, buildWindowsIpv6Command } from "../lib/ipv6.mjs";
-import { getMcpCatalog, MCP_CATEGORIES } from "../lib/mcp-catalog.mjs";
+import {
+  getMcpCatalog,
+  MCP_CATEGORIES,
+  getSshMcpConfigPath,
+  getSshMcpConfigTemplate,
+} from "../lib/mcp-catalog.mjs";
 import { startServer } from "../lib/server.mjs";
 import { ManagedProcess, processAlive } from "../lib/managed-process.mjs";
 import { detectLegacySystem, invalidateLegacyCache } from "../lib/system-legacy.mjs";
@@ -28,6 +33,7 @@ import {
   ensureMcpNativeDefaults,
   validateNativeConfig,
   inspectMcpNativeDefaults,
+  validateSshMcpConfig,
 } from "../lib/mcp-manage.mjs";
 import { updateMcpPackage } from "../lib/mcp-versions.mjs";
 
@@ -839,4 +845,117 @@ test("open-ui uses a fixed whitelist and rejects injection attempts", async () =
   await assert.rejects(() => openMcpUi("serena; calc.exe", { opener: async () => {} }), /没有受控/);
   await assert.rejects(() => openMcpUi("unknown", { opener: async () => {} }), /没有受控/);
   await assert.rejects(() => openMcpUi("cua", { opener: async () => {} }), /没有受控/);
+});
+
+test("ssh-mcp is a first-class catalog entry with resolved config-file mount and npm update source", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-ssh-catalog-"));
+  const oldHome = process.env.MCP_BRIDGE_HOME;
+  try {
+    process.env.MCP_BRIDGE_HOME = path.join(root, "home");
+    const catalog = getMcpCatalog();
+    const ssh = catalog.find((item) => item.name === "ssh-mcp");
+    assert.ok(ssh, "ssh-mcp catalog entry missing");
+    assert.equal(ssh.displayName, "SSH MCP Server");
+    assert.equal(ssh.category, "desktop");
+    assert.equal(ssh.repositoryUrl, "https://github.com/classfang/ssh-mcp-server");
+    assert.equal(ssh.preInstall.type, "npm-global");
+    assert.equal(ssh.preInstall.package, "@fangjunjie/ssh-mcp-server");
+    assert.deepEqual(ssh.preInstall.fallbackCommand, ["npx", "-y", "@fangjunjie/ssh-mcp-server@latest"]);
+    assert.equal(ssh.updateSource.type, "npm");
+    assert.equal(ssh.updateSource.package, "@fangjunjie/ssh-mcp-server");
+    const expectedConfig = path.join(root, "home", ".ssh-mcp-server", "servers.json");
+    assert.equal(getSshMcpConfigPath(), expectedConfig);
+    assert.equal(ssh.mount.transport, "stdio");
+    const configIndex = ssh.mount.args.indexOf("--config-file");
+    assert.ok(configIndex >= 0, "mount must pass --config-file");
+    assert.equal(ssh.mount.args[configIndex + 1], expectedConfig);
+    assert.ok(ssh.mount.args.some((arg) => arg.includes("@fangjunjie/ssh-mcp-server")));
+    const update = buildUpdateCommand("ssh-mcp", catalog);
+    assert.match(update.args.join(" "), /@fangjunjie\/ssh-mcp-server@latest/);
+  } finally {
+    if (oldHome === undefined) delete process.env.MCP_BRIDGE_HOME;
+    else process.env.MCP_BRIDGE_HOME = oldHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ssh-mcp native config template is non-destructive, validated, and backed up on save", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-ssh-config-"));
+  const oldHome = process.env.MCP_BRIDGE_HOME;
+  const oldLib = process.env.MAGPIE_CONFIG_DIR;
+  try {
+    process.env.MCP_BRIDGE_HOME = path.join(root, "home");
+    process.env.MAGPIE_CONFIG_DIR = path.join(root, "magpie");
+    fs.mkdirSync(process.env.MAGPIE_CONFIG_DIR, { recursive: true });
+    const libFile = path.join(process.env.MAGPIE_CONFIG_DIR, "library.json");
+    const configPath = path.join(process.env.MCP_BRIDGE_HOME, ".ssh-mcp-server", "servers.json");
+    fs.writeFileSync(libFile, JSON.stringify({
+      mcp: [{
+        name: "ssh-mcp",
+        transport: "stdio",
+        command: "cmd",
+        args: ["/c", "ssh-mcp-server", "--config-file", configPath],
+        env: {},
+        startupTimeout: 60,
+        callTimeout: 120,
+      }],
+    }, null, 2));
+
+    const created = ensureMcpNativeDefaults("ssh-mcp");
+    assert.equal(created.created, true);
+    assert.equal(created.path, configPath);
+    const initial = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    assert.deepEqual(initial, getSshMcpConfigTemplate());
+    assert.deepEqual(validateSshMcpConfig(JSON.stringify(initial)), initial);
+
+    // Existing user config must never be overwritten or polluted with template hosts.
+    const custom = JSON.stringify({ prod: { host: "example.internal", port: 22, username: "ops", whitelist: ["^whoami$"] } }, null, 2);
+    fs.writeFileSync(configPath, custom);
+    const second = ensureMcpNativeDefaults("ssh-mcp");
+    assert.equal(second.changed, false);
+    assert.equal(fs.readFileSync(configPath, "utf8"), custom);
+    assert.throws(() => validateSshMcpConfig("[]"), /至少需要一台主机/);
+    assert.throws(() => validateSshMcpConfig(JSON.stringify([{ name: "x", host: "example.internal", port: 22, username: "ops", hostKeyFingerprint: "bad" }])), /hostKeyFingerprint/);
+
+    const cfg = getMcpConfig("ssh-mcp", { libraryFile: libFile });
+    assert.equal(cfg.native.supported, true);
+    assert.equal(cfg.native.format, "json");
+    assert.match(cfg.native.notes, /known_hosts/);
+    const edited = JSON.stringify([{ name: "ops", host: "example.internal", port: 2222, username: "ops", privateKey: "~/.ssh/id_ed25519", whitelist: ["^uptime$"], allowedRemotePaths: ["/srv/app"] }], null, 2);
+    const saved = saveMcpConfig("ssh-mcp", { mounted: { args: ["/c", "ssh-mcp-server", "--config-file", configPath] }, nativeContent: edited }, { libraryFile: libFile });
+    assert.ok(saved.backups.some((p) => p.endsWith("servers.json.bak")));
+    assert.equal(fs.readFileSync(configPath, "utf8"), edited);
+    assert.equal(fs.readFileSync(`${configPath}.bak`, "utf8"), custom);
+    assert.throws(() => saveMcpConfig("ssh-mcp", { nativeContent: "{invalid" }, { libraryFile: libFile }), /SSH MCP JSON 格式错误/);
+  } finally {
+    if (oldHome === undefined) delete process.env.MCP_BRIDGE_HOME;
+    else process.env.MCP_BRIDGE_HOME = oldHome;
+    if (oldLib === undefined) delete process.env.MAGPIE_CONFIG_DIR;
+    else process.env.MAGPIE_CONFIG_DIR = oldLib;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ssh-mcp uses the npx cache version and global npm update command", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-ssh-version-"));
+  const oldCache = process.env.MCP_BRIDGE_NPX_CACHE;
+  try {
+    const pkgDir = path.join(root, "_npx", "abc123", "node_modules", "@fangjunjie", "ssh-mcp-server");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "@fangjunjie/ssh-mcp-server", version: "2.0.3" }));
+    process.env.MCP_BRIDGE_NPX_CACHE = path.join(root, "_npx");
+    const item = {
+      id: "ssh-mcp",
+      name: "ssh-mcp",
+      runtime: "npm",
+      mountedConfig: { command: "npx", args: ["-y", "@fangjunjie/ssh-mcp-server@latest", "--config-file", "C:\\temp\\servers.json"] },
+      updateSource: { type: "npm", package: "@fangjunjie/ssh-mcp-server", updateCommand: ["npm", "install", "-g", "@fangjunjie/ssh-mcp-server@latest"] },
+    };
+    const update = buildUpdateCommand("ssh-mcp", [item]);
+    assert.match(update.args.join(" "), /--package @fangjunjie\/ssh-mcp-server@latest/);
+  } finally {
+    if (oldCache === undefined) delete process.env.MCP_BRIDGE_NPX_CACHE;
+    else process.env.MCP_BRIDGE_NPX_CACHE = oldCache;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

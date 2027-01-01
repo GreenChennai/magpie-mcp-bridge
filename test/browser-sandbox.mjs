@@ -156,6 +156,15 @@ async function main() {
         startupTimeout: 60,
         callTimeout: 120,
       },
+      {
+        name: "ssh-mcp",
+        transport: "stdio",
+        command: "cmd",
+        args: ["/c", "ssh-mcp-server", "--config-file", path.join(tempRoot, "home", ".ssh-mcp-server", "servers.json")],
+        env: {},
+        startupTimeout: 60,
+        callTimeout: 120,
+      },
     ],
   };
   fs.writeFileSync(path.join(tempMagpieDir, "library.json"), JSON.stringify(tempLibrary, null, 2), "utf8");
@@ -361,13 +370,15 @@ async function main() {
         activeTab: document.querySelector(".tab.active")?.dataset?.tab || "",
         cards: document.querySelectorAll("#mcp-grid .mcp-card").length,
         versionLines: document.querySelectorAll("#mcp-grid .mcp-version-line").length,
+        hasSshCard: Array.from(document.querySelectorAll("#mcp-grid .mcp-card")).some((card) => card.textContent.includes("SSH MCP Server")),
+        sshVersion: document.querySelector('[data-version-name="ssh-mcp"]')?.textContent || "",
         hasCheckButton: Boolean(document.querySelector("#btn-check-updates")),
         hasInstallButton: Boolean(document.querySelector('#mcp-grid button[data-act="install"]'))
       }))()`);
       if (mcpState?.activeTab === "mcp" && mcpState.cards > 0 && mcpState.versionLines > 0 && mcpState.hasCheckButton) break;
       await delay(150);
     }
-    if (!mcpState || mcpState.cards === 0 || mcpState.versionLines !== mcpState.cards || !mcpState.hasCheckButton) {
+    if (!mcpState || mcpState.cards === 0 || mcpState.versionLines !== mcpState.cards || !mcpState.hasCheckButton || !mcpState.hasSshCard) {
       throw new Error(`MCP page did not render versions/cards: ${JSON.stringify(mcpState)}`);
     }
 
@@ -406,6 +417,38 @@ async function main() {
       await delay(100);
     }
     if (!modalReady2?.command) throw new Error("MCP config modal did not reopen for mounted card");
+    await evaluate(`document.querySelector("#btn-cancel-mcp-config")?.click()`);
+    const sshConfigButton = await evaluate(`(() => {
+      const card = Array.from(document.querySelectorAll("#mcp-grid .mcp-card"))
+        .find((el) => el.textContent.includes("SSH MCP Server"));
+      const button = card?.querySelector('button[data-act="config"]');
+      if (!button) return false;
+      button.click();
+      return true;
+    })()`);
+    let sshModal = null;
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      sshModal = await evaluate(`(() => {
+        const modal = document.querySelector("#mcp-config-modal");
+        if (!modal || modal.classList.contains("hidden")) return null;
+        return {
+          title: document.querySelector("#mcp-config-title")?.textContent || "",
+          args: document.querySelector("#mcp-cfg-args")?.value || "",
+          nativeVisible: !document.querySelector("#mcp-cfg-native-wrap")?.classList.contains("hidden"),
+          nativeLabel: document.querySelector("#mcp-cfg-native-label")?.textContent || "",
+          nativeValue: document.querySelector("#mcp-cfg-native")?.value || ""
+        };
+      })()`);
+      if (sshModal?.title.includes("SSH MCP Server") && sshModal.nativeVisible) break;
+      await delay(120);
+    }
+    if (!sshConfigButton || !sshModal || !sshModal.nativeVisible || !sshModal.args.includes("--config-file")
+      || !sshModal.nativeLabel.includes("servers.json") || !sshModal.nativeValue.includes("example.internal")) {
+      throw new Error(`SSH MCP config modal is wrong: ${JSON.stringify(sshModal)}`);
+    }
+    await evaluate(`document.querySelector("#btn-cancel-mcp-config")?.click()`);
+    await evaluate(`document.querySelector('#mcp-grid .mcp-card button[data-act="config"]')?.click()`);
+    await delay(250);
     const modalTrap = await evaluate(`(() => {
       const transport = document.querySelector("#mcp-cfg-transport");
       const command = document.querySelector("#mcp-cfg-command");
