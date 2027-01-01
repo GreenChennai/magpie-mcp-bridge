@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { EventEmitter } from "node:events";
+import { fileURLToPath } from "node:url";
 import {
   parseDdnsGoYaml,
   parseCaddyfile,
@@ -34,8 +35,11 @@ import {
   validateNativeConfig,
   inspectMcpNativeDefaults,
   validateSshMcpConfig,
+  bootstrapMcpPackages,
 } from "../lib/mcp-manage.mjs";
 import { updateMcpPackage } from "../lib/mcp-versions.mjs";
+import { execCommand, execCommandSync, resolveCommand } from "../lib/cmd-exec.mjs";
+import { runPreInstall, installAndMountMcp } from "../lib/magpie-mcp.mjs";
 
 const ORIGINAL_ENV = {
   MCP_BRIDGE_DATA_DIR: process.env.MCP_BRIDGE_DATA_DIR,
@@ -67,6 +71,92 @@ async function withServer(opts, fn) {
     await srv.close();
   }
 }
+
+async function withIsolatedMcpProcessEnv(root, fn) {
+  const keys = ["PATH", "MAGPIE_CONFIG_DIR", "MCP_BRIDGE_HOME", "MAGPIE_BIN", "MCP_BRIDGE_BOOTSTRAP_MCP"];
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+  process.env.PATH = [path.dirname(process.execPath), path.join(systemRoot, "System32")].join(path.delimiter);
+  process.env.MAGPIE_CONFIG_DIR = path.join(root, "magpie");
+  process.env.MCP_BRIDGE_HOME = path.join(root, "home");
+  process.env.MAGPIE_BIN = process.execPath;
+  process.env.MCP_BRIDGE_BOOTSTRAP_MCP = "1";
+  try {
+    return await fn();
+  } finally {
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+}
+
+test("lib child_process usage is centralized in the Windows-safe command helper", () => {
+  const libDir = fileURLToPath(new URL("../lib/", import.meta.url));
+  const directImports = fs.readdirSync(libDir)
+    .filter((name) => name.endsWith(".mjs") && name !== "cmd-exec.mjs")
+    .filter((name) => {
+      const source = fs.readFileSync(path.join(libDir, name), "utf8");
+      return /\bfrom\s+["']node:child_process["']|\brequire\s*\(\s*["']node:child_process["']|\bimport\s*\(\s*["']node:child_process["']/.test(source);
+    });
+  assert.deepEqual(directImports, []);
+  const helperSource = fs.readFileSync(path.join(libDir, "cmd-exec.mjs"), "utf8");
+  assert.match(helperSource, /node_modules.*npm.*bin/s);
+  assert.match(helperSource, /windowsVerbatimArguments/);
+});
+
+test("Windows command helper runs npm and batch files without EINVAL", { skip: process.platform !== "win32" }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-cmd-exec-"));
+  try {
+    const context = {
+      platform: "win32",
+      execPath: path.join(root, "magpie-bun.exe"),
+      env: process.env,
+    };
+    const npmResolved = resolveCommand("npm.cmd", ["--version"], context);
+    assert.equal(npmResolved.via, "node-cli");
+    assert.equal(path.basename(npmResolved.command).toLowerCase(), "node.exe");
+    assert.equal(path.basename(npmResolved.args[0]).toLowerCase(), "npm-cli.js");
+    const npxResolved = resolveCommand("npx.cmd", ["--version"], context);
+    assert.equal(npxResolved.via, "node-cli");
+    assert.equal(path.basename(npxResolved.args[0]).toLowerCase(), "npx-cli.js");
+
+    const npmResult = await execCommand("npm.cmd", ["--version"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15000,
+    }, context);
+    assert.match(npmResult.stdout.trim(), /^\d+\.\d+\.\d+/);
+
+    const scriptDir = path.join(root, "dir with space");
+    fs.mkdirSync(scriptDir, { recursive: true });
+    const script = path.join(scriptDir, "probe.cmd");
+    fs.writeFileSync(
+      script,
+      "@echo off\r\nset \"A1=%~1\"\r\nset \"A2=%~2\"\r\necho A1=%A1%\r\necho A2=%A2%\r\n",
+      "ascii",
+    );
+    const batchResolved = resolveCommand(script, ["hello world", "C:\\Program Files\\x"]);
+    assert.equal(batchResolved.via, "cmd");
+    assert.equal(batchResolved.command.toLowerCase(), (process.env.ComSpec || "cmd.exe").toLowerCase());
+    assert.equal(batchResolved.args.includes("/c"), true);
+    const batchResult = await execCommand(script, ["hello world", "C:\\Program Files\\x"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15000,
+    });
+    assert.match(batchResult.stdout, /A1=hello world/);
+    assert.match(batchResult.stdout, /A2=C:\\Program Files\\x/);
+    const syncResult = execCommandSync(script, ["sync ok", "second"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15000,
+    });
+    assert.match(syncResult, /A1=sync ok/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("isPublicIpv6 distinguishes global unicast from link-local/ULA/loopback", () => {
   assert.equal(isPublicIpv6("240e:390:1234:5678::1"), true);
@@ -714,6 +804,71 @@ test("MCP update reports launch failures instead of crashing", async () => {
     },
   }), /更新 chrome-devtools 失败/);
   assert.ok(attempts.length >= 1);
+});
+
+test("MCP install/update/bootstrap paths all resolve Windows npm and npx safely", { skip: process.platform !== "win32" }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-safe-paths-"));
+  try {
+    const rawExecImpl = async (command, args) => ({ stdout: `${command} ${args.join(" ")}`, stderr: "" });
+    await withIsolatedMcpProcessEnv(root, async () => {
+      const npmCalls = [];
+      const record = async (command, args, options) => {
+        npmCalls.push({ command, args, options });
+        return rawExecImpl(command, args, options);
+      };
+
+      const pre = await runPreInstall({
+        preInstall: { type: "npm-global", package: "@example/mcp", alreadyInstalled: false },
+      }, { execImpl: record });
+      assert.match(pre.step, /^npm install -g /);
+      assert.equal(path.basename(npmCalls[0].command).toLowerCase(), "node.exe");
+      assert.equal(path.basename(npmCalls[0].args[0]).toLowerCase(), "npm-cli.js");
+      assert.deepEqual(npmCalls[0].args.slice(1), ["install", "-g", "@example/mcp"]);
+
+      const install = await installAndMountMcp("ssh-mcp", { ensureRouter: false, execImpl: record });
+      assert.equal(install.preInstall.step, "npm install -g @fangjunjie/ssh-mcp-server");
+      const installCalls = npmCalls.slice(1);
+      assert.ok(installCalls.some((call) => path.basename(call.command).toLowerCase() === "node.exe"
+        && path.basename(call.args[0]).toLowerCase() === "npm-cli.js"
+        && call.args.slice(1).join(" ").includes("@fangjunjie/ssh-mcp-server")));
+
+      const libDir = path.join(root, "magpie");
+      fs.mkdirSync(libDir, { recursive: true });
+      fs.writeFileSync(path.join(libDir, "library.json"), JSON.stringify({
+        mcp: [{ name: "ssh-mcp" }, { name: "desktop-commander" }],
+      }));
+      const beforeBootstrap = npmCalls.length;
+      const boot = await bootstrapMcpPackages({ installPackages: true, execImpl: record });
+      assert.ok(boot.installed.includes("ssh-mcp"));
+      const bootstrapCalls = npmCalls.slice(beforeBootstrap);
+      assert.ok(bootstrapCalls.length >= 1);
+      assert.ok(bootstrapCalls.every((call) => path.basename(call.command).toLowerCase() === "node.exe"
+        && path.basename(call.args[0]).toLowerCase() === "npm-cli.js"));
+
+      const updateCalls = [];
+      const updated = await updateMcpPackage("ssh-mcp", {
+        homeDir: path.join(root, "home"),
+        catalog: [{
+          name: "ssh-mcp",
+          runtime: "npm",
+          updateSource: { type: "npm", package: "@fangjunjie/ssh-mcp-server", label: "npm" },
+          mountedConfig: { command: "npm", args: ["install", "-g", "@fangjunjie/ssh-mcp-server@latest"] },
+        }],
+        execImpl: async (command, args, options) => {
+          updateCalls.push({ command, args, options });
+          return { stdout: "updated", stderr: "" };
+        },
+      });
+      assert.equal(updated.name, "ssh-mcp");
+      assert.equal(updateCalls.length, 1);
+      assert.equal(path.basename(updateCalls[0].command).toLowerCase(), "node.exe");
+      assert.equal(path.basename(updateCalls[0].args[0]).toLowerCase(), "npm-cli.js");
+      assert.ok(updateCalls[0].args.includes("@fangjunjie/ssh-mcp-server@latest"));
+      assert.equal(updateCalls[0].options.shell, undefined);
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("MCP native config validation, non-destructive defaults, and backup work", () => {
