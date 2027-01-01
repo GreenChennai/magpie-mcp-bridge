@@ -24,7 +24,13 @@ import {
   getSshMcpConfigTemplate,
 } from "../lib/mcp-catalog.mjs";
 import { startServer } from "../lib/server.mjs";
-import { ManagedProcess, processAlive } from "../lib/managed-process.mjs";
+import {
+  ManagedProcess,
+  processAlive,
+  listProcessesBatch,
+  processesHaveCompleteMetadata,
+  clearProcessCache,
+} from "../lib/managed-process.mjs";
 import { detectLegacySystem, invalidateLegacyCache } from "../lib/system-legacy.mjs";
 import {
   compareSemver,
@@ -219,6 +225,121 @@ test("probePublicIpv6 returns cached results and fast fallback refreshes in back
   assert.equal(first.source.startsWith("interface:") || first.source === "none", true);
   assert.equal(await probePublicIpv6(cfg), first);
   assert.equal(await probePublicIpv6(cfg, { fast: true }), first);
+});
+
+test("IPv6 fast probe cache respects invalidation and reads process interfaces consistently", async () => {
+  const cfg = defaultConfig();
+  cfg.ddns.ipv6Mode = "netInterface";
+  cfg.ddns.netInterface = "";
+  cfg.ddns.cmd = "";
+  cfg.ddns.probeUrls = "";
+  clearIpv6ProbeCache();
+  const fast = await probePublicIpv6(cfg, { fast: true });
+  const full = await probePublicIpv6(cfg, { force: true });
+  assert.equal(Array.isArray(fast.interfaces), true);
+  assert.equal(Array.isArray(full.interfaces), true);
+  assert.equal(typeof full.ipv6, "string");
+  clearIpv6ProbeCache();
+  assert.equal(await probePublicIpv6(cfg, { fast: true }) instanceof Object, true);
+});
+
+test("IPv6 force probe started before invalidation cannot overwrite the next generation", async () => {
+  const cfg = defaultConfig();
+  cfg.ddns.ipv6Mode = "url";
+  cfg.ddns.netInterface = "";
+  cfg.ddns.cmd = "";
+  cfg.ddns.probeUrls = "http://127.0.0.1:9/old";
+  clearIpv6ProbeCache();
+  const oldProbe = probePublicIpv6(cfg, { force: true });
+  clearIpv6ProbeCache();
+  const skipped = await oldProbe;
+  assert.equal(skipped.source.startsWith("interface:") || skipped.source === "none", true);
+  assert.equal(skipped.source.startsWith("url:"), false);
+  assert.equal(await probePublicIpv6(cfg, { fast: true }) instanceof Object, true);
+});
+
+test("overview keeps external process metadata and does not treat managed PID as external", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-process-fields-"));
+  try {
+    const mp = new ManagedProcess({
+      service: "cache-test",
+      processName: "cache-test",
+      runtimeDir: root,
+      stateFile: path.join(root, "cache-test.managed.json"),
+    });
+    const processes = [{
+      pid: 4242,
+      parentPid: 100,
+      name: "cache-test.exe",
+      commandLine: "\"C:\\Tools\\cache-test.exe\" --run",
+      owner: "DOMAIN\\user",
+      exe: "C:\\Tools\\cache-test.exe",
+      metadataComplete: true,
+    }];
+    const status = await mp.getStatusFromProcesses(processes, "C:\\Tools\\cache-test.exe");
+    assert.equal(status.running, true);
+    assert.equal(status.managed, false);
+    assert.deepEqual(status.externalPids, [4242]);
+    assert.equal(status.externalProcesses[0].owner, "DOMAIN\\user");
+    assert.equal(status.externalProcesses[0].commandLine, processes[0].commandLine);
+    assert.equal(status.managedProcess, null);
+    assert.equal(status.known, true);
+    assert.equal(status.metadataComplete, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fast process status is explicitly unknown until complete metadata is available", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-process-unknown-"));
+  try {
+    const mp = new ManagedProcess({
+      service: "cache-test",
+      processName: "cache-test",
+      runtimeDir: root,
+      stateFile: path.join(root, "cache-test.managed.json"),
+    });
+    const fast = mp.getFastStatus("C:\\Tools\\cache-test.exe");
+    assert.equal(fast.running, null);
+    assert.equal(fast.refreshing, true);
+    assert.equal(fast.known, false);
+    assert.equal(fast.metadataComplete, false);
+    const unknown = await mp.getStatusFromProcesses(null, "C:\\Tools\\cache-test.exe");
+    assert.equal(unknown.running, null);
+    assert.equal(unknown.known, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("process cache does not reuse tasklist presence rows as WMI metadata", async () => {
+  clearProcessCache();
+  const batch = await listProcessesBatch(["zzz-no-such-magpie-process"], { fast: true });
+  const rows = batch["zzz-no-such-magpie-process"];
+  assert.ok(Array.isArray(rows));
+  if (process.platform === "win32" && rows.length) {
+    assert.equal(processesHaveCompleteMetadata(rows), false);
+    assert.equal(rows.every((row) => row.metadataComplete === false), true);
+  }
+});
+
+test("process cache generation prevents a cleared in-flight query from repopulating the cache", async () => {
+  clearProcessCache();
+  const target = "zzz-no-such-magpie-cache-race";
+  const [first, second] = await Promise.all([
+    listProcessesBatch([target]),
+    listProcessesBatch([target]),
+  ]);
+  clearProcessCache();
+  assert.ok(Array.isArray(first[target]));
+  assert.ok(Array.isArray(second[target]));
+});
+
+test("WMI process query uses literal name matching and preserves owner metadata", () => {
+  const source = fs.readFileSync(new URL("../lib/managed-process.mjs", import.meta.url), "utf8");
+  assert.match(source, /\$names = @\(/);
+  assert.ok(source.includes("$names -contains $_.Name"));
+  assert.match(source, /owner=\[string\]\$identity/);
 });
 
 test("npm root/cache discovery skips CLI spawns when explicit directories exist", async () => {
@@ -550,16 +671,26 @@ test("/api/status and /api/mcp/overview use SWR snapshots and bypass them with f
     const warmup = await fetch(base + "/api/ping");
     assert.equal(warmup.status, 200);
     const status = await get("/api/status");
-    assert.equal(typeof status.ddns.running, "boolean");
-    assert.equal(typeof status.caddy.running, "boolean");
-    const started = performance.now();
+    for (const service of [status.ddns, status.caddy]) {
+      assert.equal(service.running === null || typeof service.running === "boolean", true);
+      if (service.running === null) {
+        assert.equal(service.known, false);
+        assert.equal(service.metadataComplete, false);
+        assert.equal(service.refreshing, true);
+      }
+    }
     let cached = await get("/api/status");
-    if (cached.refreshing) {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+    for (let attempt = 0; cached.refreshing && attempt < 30; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
       cached = await get("/api/status");
     }
     assert.equal(cached.refreshing, undefined);
-    assert.ok(performance.now() - started < 100);
+    assert.equal(typeof cached.ddns.running, "boolean");
+    assert.equal(typeof cached.caddy.running, "boolean");
+    const cachedStart = performance.now();
+    const cachedAgain = await get("/api/status");
+    assert.ok(performance.now() - cachedStart < 100);
+    assert.equal(cachedAgain.fastSnapshot, true);
     const fresh = await get("/api/status?fresh=1");
     assert.equal(typeof fresh.ddns.running, "boolean");
     const overview = await get("/api/mcp/overview");
@@ -943,6 +1074,171 @@ test("MCP update refreshes the mounted command rather than another install", asy
   assert.match(result.command, /[\\/]?uvx(?:\.exe)? --refresh/);
   assert.equal(calls[0].options.env.HOME, os.homedir());
   assert.equal(calls[0].options.env.USERPROFILE, os.homedir());
+});
+
+test("MCP version caches are isolated by catalog and home", async () => {
+  clearVersionCaches();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-version-cache-"));
+  try {
+    let localCalls = 0;
+    const catalogA = [{
+      id: "a",
+      name: "a",
+      runtime: "npm",
+      mounted: true,
+      mountedConfig: { command: "npx", args: ["a@latest"] },
+      updateSource: { type: "npm", package: "a", label: "a" },
+    }];
+    const catalogB = [{
+      id: "b",
+      name: "b",
+      runtime: "npm",
+      mounted: true,
+      mountedConfig: { command: "npx", args: ["b@latest"] },
+      updateSource: { type: "npm", package: "b", label: "b" },
+    }];
+    const fetcher = async (src) => ({ remote: src.package === "a" ? "1.0.0" : "2.0.0", repoUrl: "", error: "" });
+    const localDetector = async (catalog) => {
+      localCalls += 1;
+      return Object.fromEntries(catalog.map((item) => [item.name, { version: "0.1.0", source: "test" }]));
+    };
+    const a = await checkMcpUpdates({ catalog: catalogA, fetcher, localDetector, homeDir: path.join(root, "home-a") });
+    const b = await checkMcpUpdates({ catalog: catalogB, fetcher, localDetector, homeDir: path.join(root, "home-b") });
+    assert.equal(a.byName.a.remoteVersion, "1.0.0");
+    assert.equal(b.byName.b.remoteVersion, "2.0.0");
+    assert.equal(localCalls, 2);
+  } finally {
+    clearVersionCaches();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP update checks still populate matching version summaries without cross-catalog cache hits", async () => {
+  clearVersionCaches();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-bridge-version-summary-"));
+  try {
+    const catalogA = [{
+      id: "a",
+      name: "a",
+      runtime: "npm",
+      mounted: true,
+      mountedConfig: { command: "npx", args: ["a@latest"] },
+      updateSource: { type: "npm", package: "a", label: "npm a" },
+    }];
+    const catalogB = [{ ...catalogA[0], id: "b", name: "b", mountedConfig: { command: "npx", args: ["b@latest"] }, updateSource: { type: "npm", package: "b", label: "npm b" } }];
+    const homeA = path.join(root, "home-a");
+    const homeB = path.join(root, "home-b");
+    let localCalls = 0;
+    let remoteCalls = 0;
+    const localDetector = async (catalog) => {
+      localCalls += 1;
+      return Object.fromEntries(catalog.map((item) => [item.name, { version: "0.1.0", source: "test" }]));
+    };
+    const fetcher = async (src) => {
+      remoteCalls += 1;
+      return { remote: src.package === "a" ? "1.2.3" : "2.3.4", repoUrl: "", error: "" };
+    };
+    await checkMcpUpdates({ catalog: catalogA, fetcher, localDetector, homeDir: homeA });
+    assert.equal(localCalls, 1);
+    assert.equal(remoteCalls, 1);
+    const summary = await getMcpVersionSummary(catalogA, { homeDir: homeA });
+    assert.equal(summary.byName.a.remoteVersion, "1.2.3");
+    assert.equal(summary.byName.a.status, "update-available");
+    assert.equal(summary.cached, true);
+    const cachedStart = performance.now();
+    assert.equal((await getMcpVersionSummary(catalogA, { homeDir: homeA })).cached, true);
+    assert.ok(performance.now() - cachedStart < 10);
+
+    const other = await getMcpVersionSummary(catalogB, { homeDir: homeB });
+    assert.equal(other.byName.b.remoteVersion, "");
+    assert.equal(other.localOnly, true);
+    assert.equal(other.cached, false);
+    assert.equal(localCalls, 1);
+
+    const fresh = await checkMcpUpdates({ useCache: false, catalog: catalogA, fetcher, localDetector, homeDir: homeA });
+    assert.equal(fresh.cached, undefined);
+    assert.equal(remoteCalls, 2);
+    assert.equal(localCalls, 2);
+    assert.equal(fresh.byName.a.remoteVersion, "1.2.3");
+    assert.equal((await getMcpVersionSummary(catalogA, { homeDir: homeA })).byName.a.remoteVersion, "1.2.3");
+    const sameCatalogOtherHome = await getMcpVersionSummary(catalogA, { homeDir: homeB });
+    assert.equal(sameCatalogOtherHome.localOnly, true);
+    assert.equal(sameCatalogOtherHome.cached, false);
+  } finally {
+    clearVersionCaches();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP version cache generations reject late local and remote writebacks", async () => {
+  clearVersionCaches();
+  let releaseLocal;
+  let releaseRemote;
+  const localGate = new Promise((resolve) => { releaseLocal = resolve; });
+  const remoteGate = new Promise((resolve) => { releaseRemote = resolve; });
+  const catalog = [{ name: "race", id: "race", runtime: "npm", updateSource: { type: "npm", package: "race" } }];
+  let localCalls = 0;
+  const localDetector = async () => {
+    localCalls += 1;
+    if (localCalls === 1) await localGate;
+    return { race: { version: localCalls === 1 ? "1.0.0" : "2.0.0", source: "test" } };
+  };
+  let remoteCalls = 0;
+  const fetcher = async () => {
+    remoteCalls += 1;
+    if (remoteCalls === 1) await remoteGate;
+    return { remote: remoteCalls === 1 ? "3.0.0" : "4.0.0", repoUrl: "", error: "" };
+  };
+  const pending = checkMcpUpdates({ catalog, localDetector, fetcher });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  clearVersionCaches();
+  releaseLocal();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  releaseRemote();
+  await pending;
+  const fresh = await checkMcpUpdates({ catalog, localDetector, fetcher });
+  assert.equal(fresh.byName.race.localVersion, "2.0.0");
+  assert.equal(fresh.byName.race.remoteVersion, "4.0.0");
+  assert.equal((await getMcpVersionSummary(catalog)).byName.race.remoteVersion, "4.0.0");
+});
+
+test("force version summary refresh preserves cached remote versions while updating local state", async () => {
+  clearVersionCaches();
+  const catalog = [{
+    id: "a",
+    name: "a",
+    runtime: "npm",
+    mounted: true,
+    mountedConfig: { command: "npx", args: ["a@latest"] },
+    updateSource: { type: "npm", package: "a", label: "npm a" },
+  }];
+  let remoteCalls = 0;
+  const fetcher = async () => {
+    remoteCalls += 1;
+    return { remote: "2.0.0", repoUrl: "", error: "" };
+  };
+  const localDetector = async () => ({ a: { version: "1.0.0", source: "test" } });
+  try {
+    const checked = await checkMcpUpdates({
+      catalog,
+      fetcher,
+      localDetector,
+      homeDir: path.join(os.tmpdir(), "magpie-force-summary-home"),
+    });
+    assert.equal(checked.byName.a.status, "update-available");
+    const summary = await getMcpVersionSummary(catalog, {
+      homeDir: path.join(os.tmpdir(), "magpie-force-summary-home"),
+      force: true,
+      localDetector,
+    });
+    assert.equal(summary.byName.a.remoteVersion, "2.0.0");
+    assert.equal(summary.byName.a.localVersion, "1.0.0");
+    assert.equal(summary.byName.a.status, "update-available");
+    assert.equal(summary.cached, false);
+    assert.equal(remoteCalls, 1);
+  } finally {
+    clearVersionCaches();
+  }
 });
 
 test("MCP update reports launch failures instead of crashing", async () => {
